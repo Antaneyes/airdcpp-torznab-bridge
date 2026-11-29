@@ -1,10 +1,11 @@
-# AirDC++ Torznab Bridge
+#
+AirDC++ Torznab Bridge
 
 [![CI](https://github.com/Antaneyes/airdcpp-torznab-bridge/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/Antaneyes/airdcpp-torznab-bridge/actions/workflows/docker-publish.yml)
 [![Release](https://img.shields.io/github/v/release/Antaneyes/airdcpp-torznab-bridge?include_prereleases)](https://github.com/Antaneyes/airdcpp-torznab-bridge/releases)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 
-An adapter that lets Radarr and Sonarr search AirDC++ hubs through Torznab and use AirDC++ as a qBittorrent-compatible download client.
+An adapter that lets Radarr and Sonarr search AirDC++ hubs through Torznab an:as a qBittorrent-compatible download client.
 
 > Version 2 is public beta software. Keep it on a trusted network and do not expose it directly to the Internet.
 
