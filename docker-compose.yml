@@ -1,6 +1,6 @@
 services:
   airdcpp-bridge:
-    image: ghcr.io/antaneyes/airdcpp-torznab-bridge:${BRIDGE_IMAGE_TAG:-beta}
+    image: ghcr.io/antaneyes/airdcpp-torznab-bridge:${BRIDGE_IMAGE_TAG:-latest}
     container_name: airdcpp-bridge
     ports:
       - "${BRIDGE_PORT:-8001}:8000"

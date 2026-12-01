@@ -2,7 +2,7 @@
 
 Puente compatible con Torznab y con el subconjunto de la API de qBittorrent utilizado por Radarr y Sonarr. Permite buscar contenido en hubs de AirDC++, iniciar descargas y seguirlas desde Arr.
 
-> La versión 2 es una beta pública. Úsala únicamente dentro de una red de confianza y no la expongas directamente a Internet.
+> Usa este bridge únicamente dentro de una red de confianza y no lo expongas directamente a Internet.
 
 **[Actualización desde v1](UPGRADING.md)** · **[Registro de cambios](../../CHANGELOG.md)** · **[README internacional](../../README.md)**
 
@@ -39,7 +39,7 @@ docker compose ps
 curl http://localhost:8001/health/ready
 ```
 
-La imagen predeterminada es `ghcr.io/antaneyes/airdcpp-torznab-bridge:beta`. Para fijar la versión usa `BRIDGE_IMAGE_TAG=2.0.0-beta.5`.
+La imagen predeterminada es `ghcr.io/antaneyes/airdcpp-torznab-bridge:latest`. Para fijar la versión usa `BRIDGE_IMAGE_TAG=2.0.0`.
 
 Si AirDC++ está en otro contenedor de la misma red Docker, usa `AIRDCPP_URL=http://airdcpp:5600` y conecta el bridge a esa red. Si AirDC++ publica el puerto 5600 en el host, usa `http://host.docker.internal:5600` con el `extra_hosts` incluido.
 

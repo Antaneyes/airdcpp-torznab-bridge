@@ -1,6 +1,17 @@
 # Changelog
 
-All notable changes are documented here. This project follows semantic versioning while allowing breaking changes between beta releases.
+All notable changes are documented here. This project follows semantic versioning.
+
+## [2.0.0] - 2026-12-01
+
+### Changed
+
+- Promoted v2 to stable release after the `2.0.0-beta.*` cycle.
+- Default Docker Compose and `.env.example` image tag updated from `beta` to `latest`.
+
+### Security
+
+- Applied Alpine OS security updates (`apk upgrade --no-cache`) in the runtime image to resolve `CVE-2026-124709` (`libcrypto3` / `libssl3`).
 
 ## [2.0.0-beta.5] - 2026-12-01
 

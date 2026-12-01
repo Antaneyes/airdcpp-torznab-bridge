@@ -1,12 +1,12 @@
 # AirDC++ Torznab Bridge
 
 [![CI](https://github.com/Antaneyes/airdcpp-torznab-bridge/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/Antaneyes/airdcpp-torznab-bridge/actions/workflows/docker-publish.yml)
-[![Release](https://img.shields.io/github/v/release/Antaneyes/airdcpp-torznab-bridge?include_prereleases)](https://github.com/Antaneyes/airdcpp-torznab-bridge/releases)
+[![Release](https://img.shields.io/github/v/release/Antaneyes/airdcpp-torznab-bridge)](https://github.com/Antaneyes/airdcpp-torznab-bridge/releases)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 
 An adapter that lets Radarr and Sonarr search AirDC++ hubs through Torznab and use AirDC++ as a qBittorrent-compatible download client.
 
-> Version 2 is public beta software. Keep it on a trusted network and do not expose it directly to the Internet.
+> Keep this bridge on a trusted network and do not expose it directly to the Internet.
 
 **[Guía completa en español](docs/es/README.md)** · **[Upgrade from v1](UPGRADING.md)** · **[Changelog](CHANGELOG.md)**
 
@@ -44,7 +44,7 @@ docker compose ps
 curl http://localhost:8001/health/ready
 ```
 
-The compose file uses `ghcr.io/antaneyes/airdcpp-torznab-bridge:beta`. Pin `BRIDGE_IMAGE_TAG=2.0.0-beta.5` in `.env` for fully reproducible upgrades.
+The compose file uses `ghcr.io/antaneyes/airdcpp-torznab-bridge:latest`. Pin `BRIDGE_IMAGE_TAG=2.0.0` in `.env` for fully reproducible upgrades.
 
 If AirDC++ is another container on the same Docker network, set `AIRDCPP_URL=http://airdcpp:5600` and attach the bridge to that network. If AirDC++ publishes port 5600 on the Docker host, the default `http://host.docker.internal:5600` works with the included `extra_hosts` entry.
 
