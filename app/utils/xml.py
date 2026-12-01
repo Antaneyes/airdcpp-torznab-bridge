@@ -23,8 +23,10 @@ def caps_xml() -> str:
     categories = ET.SubElement(root, "categories")
     movies = ET.SubElement(categories, "category", id="2000", name="Movies")
     ET.SubElement(movies, "subcat", id="2040", name="Movies/HD")
+    ET.SubElement(movies, "subcat", id="2045", name="Movies/UHD")
     tv = ET.SubElement(categories, "category", id="5000", name="TV")
     ET.SubElement(tv, "subcat", id="5040", name="TV/HD")
+    ET.SubElement(tv, "subcat", id="5045", name="TV/UHD")
     return _serialize(root)
 
 

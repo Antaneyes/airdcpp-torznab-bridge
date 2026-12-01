@@ -78,14 +78,15 @@ async def test_search_service_persists_results_and_uses_cache():
             ]
 
     class Repository:
-        releases = []
-        hashes = []
+        def __init__(self):
+            self.releases = []
+            self.hashes = []
 
-        async def save_release(self, result):
-            self.releases.append(result)
-
-        async def save_hash(self, tth, release_id):
-            self.hashes.append((tth, release_id))
+        async def save_releases(self, results):
+            for result in results:
+                self.releases.append(result)
+                if result.tth:
+                    self.hashes.append((result.tth, result.release_id))
 
     air = AirDC()
     repository = Repository()
@@ -102,6 +103,53 @@ async def test_search_service_persists_results_and_uses_cache():
     assert air.calls == 2
     assert repository.hashes == [("TTH", "a" * 40)]
 
+    # Búsqueda por tvdb_id seguida de fallback por query comparte caché si resuelven a la misma variante.
+    by_id = await service.search(None, "5000", None, None, "266775", 6, None)
+    by_query = await service.search("Movie", "5000", None, None, None, 6, None)
+    assert by_id == by_query
+    assert air.calls == 3
+
+
+async def test_single_episode_search_falls_back_to_1x01_format():
+    mib = 1024 * 1024
+
+    class Metadata:
+        async def details(self, *args):
+            return MediaMetadata(["La Ruta"], "La Ruta", "La Ruta", "es")
+
+    class AirDC:
+        def __init__(self):
+            self.queries: list[str] = []
+
+        async def search(self, variants, season, extensions):
+            self.queries.append(variants[0])
+            if variants[0].endswith("1x01"):
+                return [
+                    SearchResult(
+                        release_id="e" * 40,
+                        name="La Ruta 1x01 1080p.mkv",
+                        size=800 * mib,
+                        tth="TTHEP1",
+                    )
+                ]
+            return []
+
+    class Repository:
+        async def save_releases(self, results):
+            pass
+
+    air = AirDC()
+    service = SearchService(
+        cast(Any, air),
+        cast(Any, Metadata()),
+        cast(Any, Repository()),
+        AsyncTTLCache(60, 1, 10),
+        Settings(testing=True),
+    )
+    results = await service.search("La Ruta", "5000", None, None, None, 1, 1)
+    assert air.queries == ["La Ruta S01E01", "La Ruta 1x01"]
+    assert [r.release_id for r in results] == ["e" * 40]
+
 
 def test_relevance_filter_rejects_substrings_wrong_year_and_small_files():
     mib = 1024 * 1024
@@ -114,6 +162,64 @@ def test_relevance_filter_rejects_substrings_wrong_year_and_small_files():
     ]
     filtered = SearchService._filter_and_rank(results, ["Her"], "2013", None, None)
     assert [result.release_id for result in filtered] == ["1"]
+
+
+def test_relevance_filter_rejects_longer_unrelated_titles():
+    gib = 1024**3
+    results = [
+        SearchResult(
+            release_id="ok1", name="La Ruta (2022) S01 1080p WEB-DL SPANISH", size=10 * gib, item_type="bundle"
+        ),
+        SearchResult(release_id="ok2", name="La Ruta [2022] [4K] S01", size=23 * gib, item_type="bundle"),
+        SearchResult(release_id="ok3", name="la ruta S01", size=7 * gib, item_type="bundle"),
+        SearchResult(
+            release_id="ok4", name="La Ruta (2022) T1 [A3P 1080p WEBDL]", size=18 * gib, item_type="directory"
+        ),
+        SearchResult(
+            release_id="bad1", name="La ruta del dinero S01 1080p DTS 5 1", size=43 * gib, item_type="bundle"
+        ),
+        SearchResult(release_id="bad2", name="La Ruta del Sol S01 1080p", size=12 * gib, item_type="bundle"),
+    ]
+    filtered = SearchService._filter_and_rank(results, ["La Ruta"], None, 1, None, "tv")
+    assert {result.release_id for result in filtered} == {"ok1", "ok2", "ok3", "ok4"}
+
+
+def test_relevance_filter_accepts_bracket_blocks_editions_and_movie_subtitles():
+    gib = 1024**3
+    tv_results = [
+        SearchResult(release_id="mhd", name="La Ruta [MicroHD 1080p] S01", size=5 * gib, item_type="bundle"),
+        SearchResult(release_id="plat", name="La Ruta [A3P] S01 1080p", size=8 * gib, item_type="bundle"),
+        SearchResult(release_id="mini", name="La Ruta (Miniserie Completa) S01", size=9 * gib, item_type="bundle"),
+    ]
+    assert {r.release_id for r in SearchService._filter_and_rank(tv_results, ["La Ruta"], None, 1, None, "tv")} == {
+        "mhd",
+        "plat",
+        "mini",
+    }
+
+    movie_results = [
+        SearchResult(
+            release_id="ext",
+            name="El Señor de los Anillos (Edición Extendida) (2001) 1080p.mkv",
+            size=10 * gib,
+        ),
+        SearchResult(
+            release_id="loc",
+            name="Atlantis El imperio perdido (2001) 1080p.mkv",
+            size=4 * gib,
+        ),
+    ]
+    assert [
+        r.release_id
+        for r in SearchService._filter_and_rank([movie_results[0]], ["El Señor de los Anillos"], "2001", None, None)
+    ] == ["ext"]
+    # Sin TMDB (un solo alias en inglés), una película con el mismo año y raíz coincidente sigue pasando.
+    assert [
+        r.release_id
+        for r in SearchService._filter_and_rank(
+            [movie_results[1]], ["Atlantis: The Lost Empire 2001"], "2001", None, None, "movie"
+        )
+    ] == ["loc"]
 
 
 def test_deduplicates_matching_file_and_directory_preferring_tth():
@@ -180,10 +286,7 @@ async def test_adaptive_search_uses_short_title_and_rejects_small_movie_director
             ]
 
     class Repository:
-        async def save_release(self, result):
-            pass
-
-        async def save_hash(self, tth, release_id):
+        async def save_releases(self, results):
             pass
 
     air = AirDC()
@@ -220,3 +323,55 @@ def test_language_inference_requires_distinct_localized_title_and_handles_multi(
     ambiguous = [SearchResult(release_id="x", name="X.2022.Multi.mkv", size=1)]
     SearchService._infer_languages(ambiguous, MediaMetadata(["X"], "X", "X", "en"))
     assert ambiguous[0].languages == []
+
+    spanish_original = [SearchResult(release_id="es1", name="La Ruta [2022] [4K] S01", size=1)]
+    SearchService._infer_languages(spanish_original, MediaMetadata(["La Ruta"], "La Ruta", "La Ruta", "es"))
+    assert spanish_original[0].languages == ["Spanish"]
+
+
+async def test_tmdb_resolves_by_imdb_and_query_and_retries_after_failure():
+    calls = {"find": 0, "search": 0, "details": 0}
+    fail_once = {"active": True}
+
+    def handler(request: httpx.Request):
+        if request.url.path == "/3/find/tt0230011":
+            calls["find"] += 1
+            if fail_once["active"]:
+                fail_once["active"] = False
+                return httpx.Response(503)
+            return httpx.Response(200, json={"movie_results": [{"id": 10865}]})
+        if request.url.path == "/3/search/movie":
+            calls["search"] += 1
+            assert request.url.params["query"] == "Atlantis"
+            assert request.url.params["year"] == "2001"
+            return httpx.Response(200, json={"results": [{"id": 10865}]})
+        if request.url.path == "/3/movie/10865":
+            calls["details"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "title": "Atlantis: El imperio perdido",
+                    "original_title": "Atlantis: The Lost Empire",
+                    "original_language": "en",
+                    "alternative_titles": {"titles": []},
+                },
+            )
+        return httpx.Response(404)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = MetadataClient(http, "key", cache_ttl=60, failure_cache_ttl=0, cache_size=2)
+
+    # Un fallo transitorio no queda cacheado indefinidamente.
+    assert await client.titles("Fallback", imdb_id="0230011", media_type="movie") == ["Fallback"]
+    assert await client.titles("Fallback", imdb_id="tt0230011", media_type="movie") == [
+        "Atlantis: El imperio perdido",
+        "Atlantis: The Lost Empire",
+        "Fallback",
+    ]
+    assert calls["find"] == 2
+
+    # Resolución por query + año cuando no hay IDs externos.
+    by_query = await client.titles("Atlantis 2001", media_type="movie")
+    assert by_query[:2] == ["Atlantis: El imperio perdido", "Atlantis: The Lost Empire"]
+    assert calls["search"] == 1
+    await http.aclose()

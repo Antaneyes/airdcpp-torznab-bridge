@@ -133,6 +133,7 @@ def test_qbittorrent_contract_and_download_lifecycle(tmp_path):
             assert client.get("/health/ready").status_code == 200
             redirect = client.get(f"/download/{release.release_id}.torrent", follow_redirects=False)
             assert redirect.status_code == 302
+            assert "dn=Movie.mkv" in redirect.headers["location"]
             assert "tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce" in redirect.headers["location"]
             assert client.get("/download/unknown.torrent", follow_redirects=False).status_code == 404
             assert client.get("/api/v2/app/preferences").json()["save_path"] == "/downloads"
@@ -147,6 +148,8 @@ def test_qbittorrent_contract_and_download_lifecycle(tmp_path):
             assert client.post("/api/v2/torrents/add", data={"urls": magnet, "category": "radarr"}).status_code == 200
             info = client.get("/api/v2/torrents/info", params={"category": "radarr"}).json()
             assert info[0]["state"] == "uploading"
+            assert info[0]["completed"] == 100
+            assert info[0]["completion_on"] == 10
             assert info[0]["ratio"] == 1.5
             assert info[0]["name"] == "Movie.mkv"
             assert info[0]["content_path"].endswith("/Movie.mkv")
@@ -187,3 +190,133 @@ def test_qbittorrent_categories_are_configurable_and_isolated(tmp_path):
         assert set(client.get("/api/v2/torrents/categories").json()) == {"radarr4k", "sonarr4k"}
         assert client.post("/api/v2/torrents/createCategory", data={"category": "RADARR4K"}).status_code == 200
         assert client.post("/api/v2/torrents/createCategory", data={"category": "radarr"}).status_code == 400
+
+
+def test_qbittorrent_logout_revokes_session_on_server(tmp_path):
+    app = create_app(
+        settings(
+            tmp_path,
+            testing=False,
+            airdcpp_user="air",
+            airdcpp_pass="pass",
+            bridge_api_key="api",
+            bridge_username="arr",
+            bridge_password="secret",
+        )
+    )
+    with TestClient(app) as client:
+        login = client.post("/api/v2/auth/login", data={"username": "arr", "password": "secret"})
+        assert login.text == "Ok."
+        sid = login.cookies["SID"]
+        assert client.get("/api/v2/app/version").status_code == 200
+        assert client.post("/api/v2/auth/logout").text == "Ok."
+        # Reutilizar la cookie antigua debe fallar tras revocar la sesión en el servidor.
+        client.cookies.set("SID", sid)
+        assert client.get("/api/v2/app/version").status_code == 403
+
+
+def test_torznab_search_success_error_and_unsupported_operation(tmp_path):
+    app = create_app(settings(tmp_path, search_min_accepted_results=1))
+    with respx.mock:
+        respx.post("http://airdcpp/api/v1/search").mock(
+            side_effect=[httpx.Response(200, json={"id": 5}), httpx.Response(503, text="down")]
+        )
+        respx.post("http://airdcpp/api/v1/search/5/hub_search").mock(return_value=httpx.Response(204))
+        respx.get("http://airdcpp/api/v1/search/5/results/0/1000").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 1,
+                        "name": "Matrix.1999.1080p.mkv",
+                        "size": 800 * 1024 * 1024,
+                        "tth": "TTHMATRIX",
+                        "type": {"id": "file"},
+                    }
+                ],
+            )
+        )
+        respx.delete("http://airdcpp/api/v1/search/5").mock(return_value=httpx.Response(204))
+
+        with TestClient(app) as client:
+            bad_op = client.get("/torznab/api", params={"t": "music", "q": "Matrix"})
+            assert bad_op.status_code == 400
+            assert 'code="200"' in bad_op.text
+
+            bad_season = client.get("/torznab/api", params={"t": "tvsearch", "q": "Show", "season": "abc"})
+            assert bad_season.status_code == 400
+            assert 'code="201"' in bad_season.text
+
+            empty_tv = client.get("/torznab/api", params={"t": "tvsearch", "season": "", "ep": ""})
+            assert empty_tv.status_code == 200
+            assert 'name="category" value="5000"' in empty_tv.text
+
+            ok = client.get("/torznab/api", params={"t": "movie", "q": "Matrix 1999", "cat": "2000"})
+            assert ok.status_code == 200
+            assert "Matrix.1999.1080p.mkv" in ok.text
+
+            paged = client.get(
+                "/torznab/api", params={"t": "movie", "q": "Matrix 1999", "cat": "2000", "limit": "10", "offset": "1"}
+            )
+            assert paged.status_code == 200
+            assert "Matrix.1999.1080p.mkv" not in paged.text
+
+            fail = client.get("/torznab/api", params={"t": "movie", "q": "Other 2020", "cat": "2000"})
+            assert fail.status_code == 503
+            assert 'code="900"' in fail.text
+
+
+def test_qbittorrent_marks_missing_bundle_as_error(tmp_path):
+    app = create_app(settings(tmp_path))
+    release = SearchResult(release_id="c" * 40, name="Vanished.mkv", size=100, tth="TTHV")
+    with respx.mock:
+        respx.get("http://airdcpp/api/v1/queue/bundles/0/1000").mock(return_value=httpx.Response(200, json=[]))
+        respx.post("http://airdcpp/api/v1/search").mock(return_value=httpx.Response(200, json={"id": 9}))
+        respx.post("http://airdcpp/api/v1/search/9/hub_search").mock(return_value=httpx.Response(204))
+        respx.get("http://airdcpp/api/v1/search/9/results/0/1000").mock(
+            return_value=httpx.Response(
+                200,
+                json=[{"id": 1, "name": "Vanished.mkv", "size": 100, "tth": "TTHV", "type": {"id": "file"}}],
+            )
+        )
+        respx.post("http://airdcpp/api/v1/search/9/results/1/download").mock(
+            return_value=httpx.Response(200, json={"bundle_info": {"id": 99}})
+        )
+        respx.delete("http://airdcpp/api/v1/search/9").mock(return_value=httpx.Response(204))
+
+        with TestClient(app) as client:
+            asyncio.run(app.state.repository.save_release(release))
+            magnet = f"magnet:?xt=urn:btih:{release.release_id}&dn=Vanished.mkv"
+            assert client.post("/api/v2/torrents/add", data={"urls": magnet, "category": "radarr"}).status_code == 200
+            info = client.get("/api/v2/torrents/info", params={"category": "radarr"}).json()
+            assert info[0]["state"] == "error"
+
+
+def test_uppercase_infohash_is_normalized_across_endpoints(tmp_path):
+    app = create_app(settings(tmp_path))
+    release = SearchResult(release_id="a" * 40, name="Upper.mkv", size=100, tth="TTHU")
+    upper_id = release.release_id.upper()
+    with respx.mock:
+        respx.post("http://airdcpp/api/v1/search").mock(return_value=httpx.Response(200, json={"id": 12}))
+        respx.post("http://airdcpp/api/v1/search/12/hub_search").mock(return_value=httpx.Response(204))
+        respx.get("http://airdcpp/api/v1/search/12/results/0/1000").mock(
+            return_value=httpx.Response(
+                200,
+                json=[{"id": 1, "name": "Upper.mkv", "size": 100, "tth": "TTHU", "type": {"id": "file"}}],
+            )
+        )
+        respx.post("http://airdcpp/api/v1/search/12/results/1/download").mock(
+            return_value=httpx.Response(200, json={"bundle_info": {"id": 77}})
+        )
+        respx.delete("http://airdcpp/api/v1/search/12").mock(return_value=httpx.Response(204))
+
+        with TestClient(app) as client:
+            asyncio.run(app.state.repository.save_release(release))
+            assert client.get(f"/download/{upper_id}.torrent", follow_redirects=False).status_code == 302
+            magnet = f"magnet:?xt=urn:btih:{upper_id}&dn=Upper.mkv"
+            assert client.post("/api/v2/torrents/add", data={"urls": magnet, "category": "radarr"}).status_code == 200
+            assert client.get("/api/v2/torrents/properties", params={"hash": upper_id}).status_code == 200
+            assert len(client.get("/api/v2/torrents/files", params={"hash": upper_id}).json()) == 1
+            respx.get("http://airdcpp/api/v1/queue/bundles/0/1000").mock(return_value=httpx.Response(200, json=[]))
+            assert len(client.get("/api/v2/torrents/info", params={"hashes": upper_id}).json()) == 1
+            assert client.get("/api/v2/torrents/info", params={"hashes": "0" * 40}).json() == []

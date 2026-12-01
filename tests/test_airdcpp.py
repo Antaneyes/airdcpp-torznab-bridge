@@ -86,6 +86,8 @@ async def test_upstream_failures_are_explicit():
         await client.bundles()
     with pytest.raises(AirDCError):
         await client.search(["Movie"])
+    with pytest.raises(AirDCError):
+        await client.remove_bundle("88")
     await http.aclose()
 
 
@@ -164,6 +166,55 @@ async def test_season_search_falls_back_to_all_result_types():
     await http.aclose()
 
 
+async def test_season_search_skips_fallback_when_directory_candidates_already_inspected():
+    hub_queries = []
+
+    def handler(request: httpx.Request):
+        path = request.url.path
+        if path == "/api/v1/search" and request.method == "POST":
+            return httpx.Response(200, json={"id": 43})
+        if path.endswith("/hub_search"):
+            hub_queries.append(request.read())
+            return httpx.Response(204)
+        if "/results/0/" in path:
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 9,
+                        "name": "Show (2020)",
+                        "path": "/Show (2020)/",
+                        "size": 500 * 1024 * 1024,
+                        "type": {"id": "directory", "files": 5},
+                        "users": {"user": {"cid": "CID-1", "hub_url": "adc://hub"}},
+                    }
+                ],
+            )
+        if path == "/api/v1/filelists" and request.method == "GET":
+            return httpx.Response(200, json=[])
+        if path == "/api/v1/filelists" and request.method == "POST":
+            return httpx.Response(200, json={"id": "CID-1"})
+        if path == "/api/v1/filelists/CID-1" and request.method == "GET":
+            return httpx.Response(200, json={"state": {"id": "loaded"}, "location": {"path": "/Show (2020)/"}})
+        if path == "/api/v1/filelists/CID-1/items/0/1000":
+            return httpx.Response(
+                200,
+                json={
+                    "list_path": "/Show (2020)/",
+                    "items": [{"name": "Season 01", "path": "/Show (2020)/Season 01/", "type": {"id": "directory"}}],
+                },
+            )
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    client, http = make_client(handler)
+    results = await client.search(["Show"], season=6)
+    assert results == []
+    assert len(hub_queries) == 1
+    await http.aclose()
+
+
 def test_result_filters_seasons_extensions_and_invalid_items():
     client, _ = make_client(lambda request: httpx.Response(200))
     raw = [
@@ -174,6 +225,117 @@ def test_result_filters_seasons_extensions_and_invalid_items():
     results = client._convert_results(raw, "Show", 1, (".mkv",))
     assert [r.name for r in results] == ["Show Temporada 01"]
     assert results[0].tth is None
+
+
+def test_convert_results_deduplicates_same_source_cid_and_path():
+    client, _ = make_client(lambda request: httpx.Response(200))
+    path = "/phobos/Series/La Ruta (2022)/La.Ruta.S01.1080p.WEB-DL/"
+    users = {"count": 1, "user": {"cid": "CID-PHOBOS", "hub_url": "adc://hub"}}
+    raw = [
+        {
+            "id": 10,
+            "name": "La.Ruta.S01.1080p.WEB-DL",
+            "path": path,
+            "size": 10 * 1024**3,
+            "type": {"id": "directory", "files": 8},
+            "users": users,
+        },
+        {
+            "id": f"filelist:CID-PHOBOS:{path}",
+            "name": "La.Ruta.S01.1080p.WEB-DL",
+            "path": path,
+            "size": 10 * 1024**3,
+            "type": {"id": "bundle", "files": 8},
+            "users": users,
+            "_verified_display": "La Ruta (2022) S01 1080p WEB DL SPANISH",
+            "_download_via_filelist": True,
+        },
+    ]
+    results = client._convert_results(raw, "La Ruta", 1, (".mkv",))
+    assert len(results) == 1
+    assert results[0].download_via_filelist is True
+    assert results[0].name == "La Ruta (2022) S01 1080p WEB DL SPANISH"
+
+
+async def test_download_falls_back_to_other_user_with_same_tth_and_checks_hub_search_errors():
+    def handler(request: httpx.Request):
+        path = request.url.path
+        if path == "/api/v1/search" and request.method == "POST":
+            return httpx.Response(200, json={"id": 15})
+        if path.endswith("/hub_search"):
+            return httpx.Response(204)
+        if "/results/0/" in path:
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 99,
+                        "name": "Movie.OtherCopy.mkv",
+                        "path": "/Other/Movie.OtherCopy.mkv",
+                        "size": 100,
+                        "tth": "TTH-EXACT",
+                        "type": {"id": "file"},
+                        "users": {"user": {"cid": "CID-OTHER"}},
+                    }
+                ],
+            )
+        if path.endswith("/results/99/download"):
+            return httpx.Response(200, json={"bundle_info": {"id": 321}})
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    client, http = make_client(handler)
+    release = SearchResult(
+        release_id="a" * 40,
+        name="Movie.mkv",
+        size=100,
+        tth="TTH-EXACT",
+        source_cid="CID-OFFLINE",
+        source_path="/Offline/Movie.mkv",
+    )
+    assert await client.download(release) == "321"
+    await http.aclose()
+
+    assert AirDCClient._safe_target_name("Fate/Stay Night: S01?") == "Fate Stay Night S01"
+    assert (
+        AirDCClient._common_technical_suffix(
+            ["01x01 Piloto.mkv", "01x02 Episodio.mkv"],
+            fallback_name="Temporada 1 [4K WEB-DL x265 Dual]",
+        )
+        == "2160p WEB DL x265 SPANISH"
+    )
+    assert AirDCClient._common_technical_suffix(["Show.S01E01.1080i.HDTV.mkv", "Show.S01E02.1080i.HDTV.mkv"]) == (
+        "1080i HDTV"
+    )
+
+    def fail_hub(request: httpx.Request):
+        if request.url.path == "/api/v1/search" and request.method == "POST":
+            return httpx.Response(200, json={"id": 16})
+        if request.url.path.endswith("/hub_search"):
+            return httpx.Response(500)
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    failing_client, failing_http = make_client(fail_hub)
+    with pytest.raises(AirDCError):
+        await failing_client.download(release)
+    await failing_http.aclose()
+
+
+async def test_wait_filelist_fails_fast_on_download_failed():
+    polls = 0
+
+    def handler(request: httpx.Request):
+        nonlocal polls
+        polls += 1
+        return httpx.Response(200, json={"state": {"id": "download_failed"}})
+
+    client, http = make_client(handler)
+    assert await client._wait_filelist("CID-DEAD") is False
+    assert polls == 1
+    await http.aclose()
 
 
 def test_generic_folder_is_verified_from_descendant_episodes():

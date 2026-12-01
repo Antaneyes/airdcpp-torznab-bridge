@@ -2,6 +2,29 @@
 
 All notable changes are documented here. This project follows semantic versioning while allowing breaking changes between beta releases.
 
+## [Unreleased]
+
+### Added
+
+- Torznab `limit` and `offset` pagination, UHD subcategories (`2045`, `5045`), and `1x01` fallback queries for single-episode searches.
+- Support for `hashes` filtering in `/api/v2/torrents/info` and Spanish ordinal season folder names (`1ª Temporada`, `2a Temp`).
+- Automatic periodic pruning of unreferenced old `releases` rows and batch SQLite upserts.
+
+### Changed
+
+- Replaced deterministic qBittorrent `SID` cookies with revocable server-side session tokens and constant-time API key checks across all endpoints.
+- Bounded metadata cache with TTL and parallel TMDB/TVMaze lookups.
+- Precompiled regexes, single-pass relevance scoring, faster file/directory deduplication, cached AirDC++ auth headers, and skipped redundant fallback hub searches and unchanged SQLite writes.
+- Reduced Docker build context by excluding `.venv`, caches, tests, and docs in `.dockerignore`.
+
+### Fixed
+
+- Tightened title boundary matching to reject unrelated longer titles while still allowing bracketed tags, editions, and localized movie subtitles.
+- Deduplicated identical `(source_cid, source_path)` season results and enriched season suffixes with `1080i`, `4K` (`2160p`), and subfolder tags.
+- Normalized IMDb IDs without `tt` prefix, uppercase infohashes, `t=tvsearch` default category, empty numeric Torznab params, and `target_name` filesystem characters.
+- Added TTH fallback across users when the original source disconnects, fail-fast on failed filelists, `AirDCError` wrapping on `remove_bundle`, safe `bundle_id` reassignment, and accurate `completed` byte count in `/api/v2/torrents/info`.
+- Inferred `Spanish` language for original Spanish titles (`original_language == "es"`) when no other language is declared.
+
 ## [2.0.0-beta.4] - 2026-08-15
 
 ### Fixed

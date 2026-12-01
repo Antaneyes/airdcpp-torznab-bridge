@@ -5,7 +5,9 @@ from app.utils.xml import caps_xml, error_xml, feed_xml
 
 
 def test_caps_and_empty_feed_are_valid_xml():
-    assert ET.fromstring(caps_xml()).tag == "caps"
+    caps = caps_xml()
+    assert ET.fromstring(caps).tag == "caps"
+    assert 'id="2045"' in caps and 'id="5045"' in caps
     feed = ET.fromstring(feed_xml([], "http://bridge", "key", "2000", None, None))
     assert feed.findall("./channel/item") == []
     assert ET.fromstring(error_xml(900, "upstream failed")).attrib["code"] == "900"

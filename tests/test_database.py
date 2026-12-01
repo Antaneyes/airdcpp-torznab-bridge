@@ -84,3 +84,57 @@ async def test_repository_crud(tmp_path):
     assert updated.category == "radarr"
     await repository.mark_removed(record.download_id)
     assert await repository.list_downloads() == []
+
+
+async def test_repository_upsert_and_prune_old_releases(tmp_path):
+    repository = Repository(tmp_path / "prune.db")
+    await repository.initialize()
+    referenced = SearchResult(release_id="1" * 40, name="Referenced.mkv", size=100, tth="TTH1")
+    unreferenced = SearchResult(release_id="2" * 40, name="Unreferenced.mkv", size=200, tth="TTH2")
+    await repository.save_releases([referenced, unreferenced])
+    await repository.save_download(
+        DownloadRecord(
+            download_id=referenced.release_id,
+            release_id=referenced.release_id,
+            bundle_id="10",
+            category="radarr",
+            name=referenced.name,
+            size=referenced.size,
+            added_on=1,
+        )
+    )
+    # Re-guardar un release referenciado por downloads no debe fallar por clave foránea.
+    referenced_updated = referenced.model_copy(update={"availability": 5})
+    await repository.save_releases([referenced_updated])
+    loaded = await repository.get_release(referenced.release_id)
+    assert loaded is not None and loaded.availability == 5
+
+    # Envejecemos ambos releases y purgamos: solo debe borrarse el no referenciado.
+    db = sqlite3.connect(tmp_path / "prune.db")
+    db.execute("UPDATE releases SET created_at = 1")
+    db.commit()
+    db.close()
+
+    deleted = await repository.prune_old_releases(max_age_seconds=60)
+    assert deleted == 1
+    assert await repository.get_release(referenced.release_id) is not None
+    assert await repository.get_release(unreferenced.release_id) is None
+
+    # Reutilizar un bundle_id en un nuevo download_id no debe fallar por UNIQUE.
+    second = SearchResult(release_id="3" * 40, name="Merged.mkv", size=300, tth="TTH3")
+    await repository.save_release(second)
+    await repository.save_download(
+        DownloadRecord(
+            download_id=second.release_id,
+            release_id=second.release_id,
+            bundle_id="10",
+            category="radarr",
+            name=second.name,
+            size=second.size,
+            added_on=2,
+        )
+    )
+    old_dl = await repository.get_download(referenced.release_id)
+    new_dl = await repository.get_download(second.release_id)
+    assert old_dl is not None and old_dl.bundle_id is None
+    assert new_dl is not None and new_dl.bundle_id == "10"

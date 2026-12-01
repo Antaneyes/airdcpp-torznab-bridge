@@ -1,4 +1,4 @@
-import hashlib
+import logging
 import time
 import urllib.parse
 
@@ -9,21 +9,20 @@ from app.models import DownloadRecord, DownloadState
 from app.services.airdcpp import AirDCError
 
 router = APIRouter(prefix="/api/v2")
+logger = logging.getLogger(__name__)
 
 
 def _categories(request: Request) -> tuple[str, ...]:
     return request.app.state.settings.categories
 
 
-def _sid(request: Request) -> str:
-    settings = request.app.state.settings
-    raw = f"{settings.bridge_username}:{settings.bridge_password.get_secret_value()}"
-    return hashlib.sha256(raw.encode()).hexdigest()
-
-
 def _authorized(request: Request) -> bool:
     settings = request.app.state.settings
-    return settings.allow_insecure or settings.testing or request.cookies.get("SID") == _sid(request)
+    return (
+        settings.allow_insecure
+        or settings.testing
+        or request.app.state.sessions.is_valid(request.cookies.get("SID"))
+    )
 
 
 def _auth_error() -> Response:
@@ -38,12 +37,14 @@ async def login(request: Request) -> Response:
     valid = valid_login(str(form.get("username", "")), str(form.get("password", "")), settings)
     response = Response("Ok." if valid else "Fails.", status_code=200, media_type="text/plain")
     if valid:
-        response.set_cookie("SID", _sid(request), httponly=True, samesite="strict", path="/")
+        sid = request.app.state.sessions.create()
+        response.set_cookie("SID", sid, httponly=True, samesite="strict", path="/")
     return response
 
 
 @router.post("/auth/logout")
-async def logout() -> Response:
+async def logout(request: Request) -> Response:
+    request.app.state.sessions.revoke(request.cookies.get("SID"))
     response = Response("Ok.", media_type="text/plain")
     response.delete_cookie("SID", path="/")
     return response
@@ -81,7 +82,18 @@ async def _refresh(request: Request, category: str | None = None) -> list[Downlo
     bundles = await request.app.state.airdcpp.bundles()
     by_id = {str(b.get("id")): b for b in bundles}
     refreshed: list[DownloadRecord] = []
+    updated: list[DownloadRecord] = []
     for record in records:
+        before = (
+            record.size,
+            record.downloaded,
+            record.progress,
+            record.speed,
+            record.eta,
+            record.name,
+            record.state,
+            record.completed_on,
+        )
         bundle = by_id.get(record.bundle_id or "")
         if bundle:
             size = int(float(bundle.get("size", record.size)))
@@ -101,14 +113,40 @@ async def _refresh(request: Request, category: str | None = None) -> list[Downlo
                 record.completed_on = int(bundle.get("time_finished") or record.completed_on or time.time())
             elif progress > 0:
                 record.state = DownloadState.DOWNLOADING
-            await repository.save_download(record)
+        elif (
+            record.bundle_id
+            and len(bundles) < 1000
+            and record.state in {DownloadState.QUEUED, DownloadState.DOWNLOADING}
+        ):
+            record.state = DownloadState.FAILED
+            record.speed = 0
+        after = (
+            record.size,
+            record.downloaded,
+            record.progress,
+            record.speed,
+            record.eta,
+            record.name,
+            record.state,
+            record.completed_on,
+        )
+        if after != before:
+            updated.append(record)
         refreshed.append(record)
+    await repository.save_downloads(updated)
     return refreshed
 
 
 def _qbit_item(record: DownloadRecord, save_path: str, ratio: float) -> dict:
     completed = record.state == DownloadState.COMPLETED
-    state = "uploading" if completed else ("downloading" if record.progress > 0 else "stalledDL")
+    if completed:
+        state = "uploading"
+    elif record.state == DownloadState.FAILED:
+        state = "error"
+    elif record.progress > 0:
+        state = "downloading"
+    else:
+        state = "stalledDL"
     uploaded = int(record.size * ratio) if completed else 0
     return {
         "hash": record.download_id,
@@ -120,7 +158,7 @@ def _qbit_item(record: DownloadRecord, save_path: str, ratio: float) -> dict:
         "eta": 0 if completed else record.eta,
         "state": state,
         "amount_left": max(0, record.size - record.downloaded),
-        "completed": record.completed_on,
+        "completed": record.downloaded,
         "save_path": save_path,
         "content_path": f"{save_path.rstrip('/')}/{record.name}",
         "category": record.category,
@@ -137,13 +175,16 @@ def _qbit_item(record: DownloadRecord, save_path: str, ratio: float) -> dict:
 
 
 @router.get("/torrents/info")
-async def torrent_info(request: Request, category: str | None = None):
+async def torrent_info(request: Request, category: str | None = None, hashes: str | None = None):
     if not _authorized(request):
         return _auth_error()
     try:
         records = await _refresh(request, category)
     except AirDCError as exc:
         return Response(str(exc), status_code=502, media_type="text/plain")
+    if hashes:
+        wanted = {item.strip().lower() for item in hashes.split("|") if item.strip()}
+        records = [record for record in records if record.download_id in wanted]
     settings = request.app.state.settings
     return [_qbit_item(record, settings.save_path, settings.completed_ratio) for record in records]
 
@@ -166,7 +207,7 @@ async def main_data(request: Request, category: str | None = None):
 async def torrent_properties(request: Request, hash: str):
     if not _authorized(request):
         return _auth_error()
-    record = await request.app.state.repository.get_download(hash)
+    record = await request.app.state.repository.get_download(hash.strip().lower())
     if not record:
         return Response("Not found", status_code=404)
     return {
@@ -183,7 +224,7 @@ async def torrent_properties(request: Request, hash: str):
 async def torrent_files(request: Request, hash: str):
     if not _authorized(request):
         return _auth_error()
-    record = await request.app.state.repository.get_download(hash)
+    record = await request.app.state.repository.get_download(hash.strip().lower())
     if not record:
         return []
     return [
@@ -216,7 +257,7 @@ async def torrent_add(request: Request) -> Response:
         parsed = urllib.parse.urlparse(url.strip())
         params = urllib.parse.parse_qs(parsed.query)
         xt = params.get("xt", [""])[0]
-        release_id = xt.rsplit(":", 1)[-1]
+        release_id = xt.rsplit(":", 1)[-1].strip().lower()
         release = await request.app.state.repository.get_release(release_id)
         if not release:
             continue
@@ -234,7 +275,8 @@ async def torrent_add(request: Request) -> Response:
                 )
             )
             success = True
-        except AirDCError:
+        except AirDCError as exc:
+            logger.warning("No se pudo iniciar la descarga %s (%s): %s", release_id, release.name, exc)
             continue
     return Response("Ok." if success else "Fallo.", status_code=200 if success else 502, media_type="text/plain")
 
@@ -246,7 +288,10 @@ async def torrent_delete(request: Request) -> Response:
     form = await request.form()
     hashes = str(form.get("hashes", ""))
     delete_files = str(form.get("deleteFiles", "false")).lower() == "true"
-    for download_id in hashes.split("|"):
+    for raw_id in hashes.split("|"):
+        download_id = raw_id.strip().lower()
+        if not download_id:
+            continue
         record = await request.app.state.repository.get_download(download_id)
         if not record:
             continue
@@ -267,8 +312,10 @@ async def set_category(request: Request) -> Response:
     category = str(form.get("category", "")).strip().lower()
     if category not in _categories(request):
         return Response("Categoría no soportada", status_code=400)
-    for download_id in str(form.get("hashes", "")).split("|"):
-        await request.app.state.repository.update_category(download_id, category)
+    for raw_id in str(form.get("hashes", "")).split("|"):
+        download_id = raw_id.strip().lower()
+        if download_id:
+            await request.app.state.repository.update_category(download_id, category)
     return Response("Ok.", media_type="text/plain")
 
 

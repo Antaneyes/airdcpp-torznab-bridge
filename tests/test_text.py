@@ -31,6 +31,8 @@ def test_normalization_and_variants():
     assert flattened[:2] == ["Atlantis 2001", "Atlantis The Lost Empire 2001"]
     assert all("2001 2001" not in variant for variant in flattened)
     assert season_pattern(1).search("Serie Temporada 01 1080p")
+    assert season_pattern(1).search("Serie 1ª Temporada")
+    assert season_pattern(2).search("Serie 2a Temp")
     assert detect_languages("Es por tu bien (2024)") == []
     assert detect_languages("Érase una vez en América (1984)") == []
     assert detect_languages("Movie [es Opus 5.1, en Opus 5.1]") == ["Spanish", "English"]

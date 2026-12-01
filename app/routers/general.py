@@ -4,7 +4,7 @@ from fastapi import APIRouter, Request, Response
 from fastapi.responses import RedirectResponse
 
 from app import __version__
-from app.core.security import validate_api_key
+from app.core.security import is_valid_api_key, validate_api_key
 from app.services.airdcpp import AirDCError
 from app.utils.xml import COMPAT_TRACKER, error_xml
 
@@ -14,7 +14,7 @@ router = APIRouter()
 @router.get("/browse/{release_id}")
 async def browse_release(release_id: str, request: Request) -> Response:
     validate_api_key(request, request.app.state.settings)
-    release = await request.app.state.repository.get_release(release_id)
+    release = await request.app.state.repository.get_release(release_id.strip().lower())
     if not release:
         return Response("El resultado ha caducado o no existe", status_code=404)
     try:
@@ -42,14 +42,17 @@ async def ready(request: Request) -> Response:
 
 @router.get("/download/{release_id}")
 @router.get("/download/{release_id}.torrent")
-async def download_redirect(request: Request, release_id: str, name: str = "file", apikey: str = "") -> Response:
+async def download_redirect(request: Request, release_id: str, name: str = "", apikey: str = "") -> Response:
+    release_id = release_id.strip().lower()
     if release_id.endswith(".torrent"):
         release_id = release_id[:-8]
     settings = request.app.state.settings
-    if not (settings.allow_insecure or settings.testing) and apikey != settings.bridge_api_key.get_secret_value():
+    if not is_valid_api_key(apikey, settings):
         return Response(error_xml(100, "API key inválida"), status_code=401, media_type="application/xml")
-    if not await request.app.state.repository.get_release(release_id):
+    release = await request.app.state.repository.get_release(release_id)
+    if not release:
         return Response("Resultado caducado o desconocido", status_code=404)
+    display_name = name or release.name
     tracker = urllib.parse.quote(COMPAT_TRACKER, safe="")
-    magnet = f"magnet:?xt=urn:btih:{release_id}&dn={urllib.parse.quote(name, safe='')}&tr={tracker}"
+    magnet = f"magnet:?xt=urn:btih:{release_id}&dn={urllib.parse.quote(display_name, safe='')}&tr={tracker}"
     return Response(status_code=302, headers={"Location": magnet})

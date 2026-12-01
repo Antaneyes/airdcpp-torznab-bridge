@@ -9,6 +9,7 @@ from fastapi import FastAPI, Request
 from app import __version__
 from app.config import Settings, get_settings
 from app.core.logging import setup_logging
+from app.core.security import SessionStore
 from app.routers import general, qbittorrent, torznab
 from app.services.airdcpp import AirDCClient
 from app.services.cache import AsyncTTLCache
@@ -36,6 +37,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         application.state.settings = configured
         application.state.repository = repository
+        application.state.sessions = SessionStore()
         application.state.airdcpp = airdcpp
         application.state.search_cache = cache
         application.state.search_service = SearchService(airdcpp, metadata, repository, cache, configured)
