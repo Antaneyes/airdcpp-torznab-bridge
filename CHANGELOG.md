@@ -2,7 +2,7 @@
 
 All notable changes are documented here. This project follows semantic versioning while allowing breaking changes between beta releases.
 
-## [Unreleased]
+## [2.0.0-beta.5] - 2026-12-01
 
 ### Added
 
