@@ -260,6 +260,7 @@ async def torrent_add(request: Request) -> Response:
         release_id = xt.rsplit(":", 1)[-1].strip().lower()
         release = await request.app.state.repository.get_release(release_id)
         if not release:
+            logger.warning("torrents/add: release %s no encontrado", release_id)
             continue
         try:
             bundle_id = await request.app.state.airdcpp.download(release)

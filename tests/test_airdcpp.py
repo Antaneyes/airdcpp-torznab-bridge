@@ -258,11 +258,15 @@ def test_convert_results_deduplicates_same_source_cid_and_path():
 
 
 async def test_download_falls_back_to_other_user_with_same_tth_and_checks_hub_search_errors():
+    hub_payloads = []
+    download_payloads = []
+
     def handler(request: httpx.Request):
         path = request.url.path
         if path == "/api/v1/search" and request.method == "POST":
             return httpx.Response(200, json={"id": 15})
         if path.endswith("/hub_search"):
+            hub_payloads.append(request.read())
             return httpx.Response(204)
         if "/results/0/" in path:
             return httpx.Response(
@@ -280,6 +284,7 @@ async def test_download_falls_back_to_other_user_with_same_tth_and_checks_hub_se
                 ],
             )
         if path.endswith("/results/99/download"):
+            download_payloads.append(request.read())
             return httpx.Response(200, json={"bundle_info": {"id": 321}})
         if request.method == "DELETE":
             return httpx.Response(204)
@@ -295,6 +300,9 @@ async def test_download_falls_back_to_other_user_with_same_tth_and_checks_hub_se
         source_path="/Offline/Movie.mkv",
     )
     assert await client.download(release) == "321"
+    assert b'"file_type":"tth"' in hub_payloads[0]
+    assert b'"pattern":"TTH-EXACT"' in hub_payloads[0]
+    assert b'"target_directory":"/downloads/"' in download_payloads[0]
     await http.aclose()
 
     assert AirDCClient._safe_target_name("Fate/Stay Night: S01?") == "Fate Stay Night S01"
@@ -754,4 +762,153 @@ async def test_filelist_lock_serializes_same_cid_and_allows_different_cids():
 
     assert max_same_cid == 1
     assert client._filelist_locks == {}
+    await http.aclose()
+
+
+async def test_download_without_tth_uses_custom_save_path_and_no_tth_file_type():
+    hub_payloads = []
+    download_payloads = []
+
+    def handler(request: httpx.Request):
+        path = request.url.path
+        if path == "/api/v1/search" and request.method == "POST":
+            return httpx.Response(200, json={"id": 21})
+        if path.endswith("/hub_search"):
+            hub_payloads.append(request.read())
+            return httpx.Response(204)
+        if "/results/0/" in path:
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 5,
+                        "name": "Show S01",
+                        "path": "/Series/Show S01/",
+                        "size": 500,
+                        "type": {"id": "directory"},
+                        "users": {"user": {"cid": "CID-1"}},
+                    }
+                ],
+            )
+        if path.endswith("/results/5/download"):
+            download_payloads.append(request.read())
+            return httpx.Response(200, json={"bundle_info": {"id": 501}})
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    settings = Settings(
+        testing=True,
+        airdcpp_url="http://airdcpp",
+        airdcpp_user="user",
+        airdcpp_pass=SecretStr("pass"),
+        save_path="/downloads/radarr",
+        search_poll_interval=0.1,
+        search_timeout=2,
+        download_search_timeout=15,
+        search_stable_cycles=1,
+    )
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = AirDCClient(http, settings)
+    release = SearchResult(
+        release_id="b" * 40,
+        name="Show S01",
+        size=500,
+        item_type="directory",
+        source_name="Show S01",
+        source_cid="CID-1",
+        source_path="/Series/Show S01/",
+    )
+    assert await client.download(release) == "501"
+    assert b'"file_type"' not in hub_payloads[0]
+    assert b'"target_directory":"/downloads/radarr/"' in download_payloads[0]
+    await http.aclose()
+
+
+async def test_season_validation_ignores_episode_zero_specials():
+    location = {"path": "/Mr Robot/"}
+
+    def handler(request: httpx.Request):
+        path = request.url.path
+        if path == "/api/v1/filelists" and request.method == "GET":
+            return httpx.Response(200, json=[])
+        if path == "/api/v1/filelists" and request.method == "POST":
+            return httpx.Response(200, json={"id": "CID"})
+        if path == "/api/v1/filelists/CID" and request.method == "GET":
+            return httpx.Response(200, json={"state": {"id": "loaded"}, "location": location})
+        if path == "/api/v1/filelists/CID/directory":
+            location["path"] = "/Mr Robot/T.2 [1080p-dual]/"
+            return httpx.Response(204)
+        if path == "/api/v1/filelists/CID/items/0/1000":
+            if location["path"] == "/Mr Robot/":
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "id": 2,
+                                "name": "T.2 [1080p-dual]",
+                                "path": "/Mr Robot/T.2 [1080p-dual]/",
+                                "size": 300,
+                                "type": {"id": "directory", "files": 3},
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": episode,
+                            "name": f"MR Robot.[Cap.2x{episode:02d}].mkv",
+                            "path": f"/Mr Robot/T.2 [1080p-dual]/MR Robot.[Cap.2x{episode:02d}].mkv",
+                            "size": 100,
+                            "type": {"id": "file"},
+                        }
+                        for episode in (0, 1, 2)
+                    ]
+                },
+            )
+        if path == "/api/v1/filelists/CID" and request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    client, http = make_client(handler)
+    folder = {
+        "id": "parent",
+        "name": "Mr. Robot (2015)",
+        "path": "/Mr Robot/",
+        "size": 300,
+        "type": {"id": "directory", "directories": 1, "files": 3},
+        "users": {"user": {"cid": "CID", "hub_url": "adc://hub"}},
+    }
+    inspected = await client._inspect_partial_filelist(folder, "Mr. Robot", 2)
+    assert inspected is not None
+    assert inspected["_verified_display"] == "Mr. Robot (2015) S02 1080p SPANISH"
+    assert inspected["size"] == 300
+    assert inspected["type"] == {"id": "bundle", "files": 3}
+
+    # También debe aceptar episodio 0 en _verified_season_folders.
+    parent = {
+        "id": "parent",
+        "name": "Mr. Robot (2015)",
+        "path": "/Mr Robot/",
+        "size": 300,
+        "type": {"id": "directory", "files": 3},
+        "users": {"user": {"cid": "CID", "hub_url": "adc://hub"}},
+    }
+    children = [
+        {
+            "id": f"ep-{episode}",
+            "name": f"Mr.Robot.S02E{episode:02d}.1080p.mkv",
+            "path": f"/Mr Robot/S02/ep-{episode}.mkv",
+            "size": 100,
+            "type": {"id": "file"},
+            "users": parent["users"],
+        }
+        for episode in (0, 1, 2)
+    ]
+    verified = client._verified_season_folders([parent, *children], 2)
+    assert verified == {"parent": "Mr. Robot (2015) S02 1080p"}
     await http.aclose()

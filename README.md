@@ -86,14 +86,16 @@ If containers share a Docker network, use the service name and internal port ins
 | `ALLOW_FILE_DELETE` | no | `false` | Allows removal requests to delete downloaded data |
 | `AIRDCPP_MAX_ACTIVE_SEARCHES` | no | `1` | Maximum simultaneous hub searches |
 | `SEARCH_TIMEOUT` | no | `10` | Maximum seconds per search variant |
+| `DOWNLOAD_SEARCH_TIMEOUT` | no | `30` | Maximum seconds to locate a source or prepare a folder when starting a download |
 | `SEARCH_CACHE_TTL` | no | `300` | Positive result cache lifetime |
 | `SEARCH_NEGATIVE_CACHE_TTL` | no | `30` | Empty result cache lifetime |
 | `SEARCH_CACHE_SIZE` | no | `256` | Maximum cached searches |
 | `SEARCH_MIN_ACCEPTED_RESULTS` | no | `5` | Result count before stopping variant expansion |
 | `SEARCH_MAX_VARIANTS` | no | `4` | Maximum title variants per request |
 | `SEARCH_MAX_RESULTS` | no | `1000` | Maximum AirDC++ results read |
-| `SEASON_INSPECT_MAX` | no | `10` | Ambiguous folders inspected per season search |
-| `SEASON_INSPECT_TIMEOUT` | no | `5` | File-list inspection timeout |
+| `SEASON_INSPECT_MAX` | no | `10` | Ambiguous folders inspected per season search (0–200) |
+| `SEASON_INSPECT_TIMEOUT` | no | `5` | File-list inspection timeout in seconds (1–120) |
+| `SEASON_INSPECT_CONCURRENCY` | no | `3` | Concurrent file-list inspections per season search (1–16) |
 | `LOG_LEVEL` | no | `INFO` | Python logging level |
 | `ALLOW_INSECURE` | no | `false` | Disables bridge authentication; isolated test networks only |
 

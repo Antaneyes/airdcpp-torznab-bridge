@@ -21,7 +21,10 @@ _SEP_RE = re.compile(r"[ ._-]+")
 _INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _TECH_SUFFIX_EXTRACTORS = (
     ("resolution", re.compile(r"\b(2160p|4k|1080p|1080i|720p|576p|480p)\b", re.I)),
-    ("source", re.compile(r"\b(AMZN[ ._-]*)?(WEB[ ._-]?DL|WEBRIP|BLU[ ._-]?RAY|HDTV)\b", re.I)),
+    (
+        "source",
+        re.compile(r"\b(AMZN[ ._-]*)?(WEB[ ._-]?DL|WEBRIP|BLU[ ._-]?RAY|BDRIP|BRRIP|REMUX|DVDRIP|HDTV)\b", re.I),
+    ),
     ("audio", re.compile(r"\b(EAC3|DDP|DD|AC3|DTS|AAC|TRUEHD|ATMOS)(?:[ ._-]*\d[ .]?\d)?\b", re.I)),
     ("codec", re.compile(r"\b(HEVC|H[ .]?265|H[ .]?264|AVC|X265|X264)\b", re.I)),
 )
@@ -304,7 +307,7 @@ class AirDCClient:
             ]
             if not descendants or any(marker[0] != season for _, marker in descendants):
                 continue
-            episodes = sorted({marker[1] for _, marker in descendants})
+            episodes = sorted({marker[1] for _, marker in descendants if marker[1] != 0})
             if len(episodes) < 2 or episodes != list(range(1, episodes[-1] + 1)):
                 continue
             declared_files = int(raw_type.get("files", 0) or 0) if isinstance(raw_type, dict) else 0
@@ -385,7 +388,7 @@ class AirDCClient:
             if len(candidates) >= self.settings.season_inspect_max:
                 break
 
-        semaphore = asyncio.Semaphore(3)
+        semaphore = asyncio.Semaphore(self.settings.season_inspect_concurrency)
         open_cids: set[str] | None = None
         if candidates:
             try:
@@ -490,10 +493,15 @@ class AirDCClient:
                 if not target:
                     mixed_root = any(marker is not None and marker[0] != season for _, marker in marked)
                     marked = [(value, marker) for value, marker in marked if marker is not None and marker[0] == season]
-                if len(marked) < 2 or any(marker is None or marker[0] != season for _, marker in marked):
+                if any(marker is None or marker[0] != season for _, marker in marked):
                     return None
-                episodes = sorted({marker[1] for _, marker in marked if marker is not None})
-                if len(episodes) != len(marked) or episodes != list(range(1, episodes[-1] + 1)):
+                regular_marked = [(value, marker) for value, marker in marked if marker is not None and marker[1] != 0]
+                episodes = sorted({marker[1] for _, marker in regular_marked if marker is not None})
+                if (
+                    len(regular_marked) < 2
+                    or len(episodes) != len(regular_marked)
+                    or episodes != list(range(1, episodes[-1] + 1))
+                ):
                     return None
                 videos = [value for value, _ in marked]
                 selected_files: list[dict[str, str | int]] = []
@@ -508,7 +516,7 @@ class AirDCClient:
                 selected = target or folder
                 fallback_name = str(target.get("name") or "") if target else ""
                 suffix = self._common_technical_suffix(
-                    [str(value.get("name") or "") for value in videos], fallback_name
+                    [str(value.get("name") or "") for value, _ in regular_marked], fallback_name
                 )
                 display = f"{folder.get('name') or query} S{season:02d}" + (f" {suffix}" if suffix else "")
                 return {
@@ -647,7 +655,7 @@ class AirDCClient:
             )
             response.raise_for_status()
             download_id = str(response.json()["id"])
-            deadline = time.monotonic() + self.settings.search_timeout
+            deadline = time.monotonic() + self.settings.download_search_timeout
             while time.monotonic() < deadline:
                 current = await self.http.get(
                     f"{self.settings.airdcpp_url}/api/v1/filelists/directory_downloads/{download_id}",
@@ -676,13 +684,18 @@ class AirDCClient:
                 )
                 created.raise_for_status()
                 instance_id = created.json()["id"]
+                hub_query: dict[str, object] = (
+                    {"pattern": release.tth, "file_type": "tth"}
+                    if release.tth
+                    else {"pattern": release.source_name or release.name}
+                )
                 hub_response = await self.http.post(
                     f"{self.settings.airdcpp_url}/api/v1/search/{instance_id}/hub_search",
-                    json={"query": {"pattern": release.tth or release.source_name or release.name}, "hub_urls": []},
+                    json={"query": hub_query, "hub_urls": []},
                     headers=self.headers,
                 )
                 hub_response.raise_for_status()
-                deadline = time.monotonic() + self.settings.search_timeout
+                deadline = time.monotonic() + self.settings.download_search_timeout
                 selected = None
                 expected_name = normalize_text(release.source_name or release.name)
                 while time.monotonic() < deadline and selected is None:
@@ -717,7 +730,7 @@ class AirDCClient:
                     raise AirDCError("No se encontró una fuente exacta para la descarga")
                 response = await self.http.post(
                     f"{self.settings.airdcpp_url}/api/v1/search/{instance_id}/results/{selected['id']}/download",
-                    json={"priority": 3},
+                    json={"priority": 3, "target_directory": f"{self.settings.save_path.rstrip('/')}/"},
                     headers=self.headers,
                 )
                 response.raise_for_status()
