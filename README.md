@@ -109,7 +109,7 @@ If containers share a Docker network, use the service name and internal port ins
 
 See [SECURITY.md](SECURITY.md) before exposing the service beyond a private LAN.
 
-To update within the beta channel:
+To update to a newer release:
 
 ```bash
 docker compose pull
@@ -117,7 +117,7 @@ docker compose up -d
 curl http://localhost:8001/health/ready
 ```
 
-Back up the data volume before changing between numbered beta releases. Use a numbered `BRIDGE_IMAGE_TAG` when automatic beta updates are not desired.
+Back up the data volume before upgrading. Use a numbered `BRIDGE_IMAGE_TAG` when automatic updates are not desired.
 
 ## Development
 

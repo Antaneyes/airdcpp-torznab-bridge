@@ -28,7 +28,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         configured.validate_runtime()
         repository = Repository(configured.db_path)
         await repository.initialize()
-        timeout = httpx.Timeout(configured.search_timeout + 5, connect=5)
+        timeout = httpx.Timeout(max(configured.search_timeout, configured.download_search_timeout) + 5, connect=5)
         http = httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False)
         airdcpp = AirDCClient(http, configured)
         metadata = MetadataClient(http, configured.tmdb_api_key.get_secret_value())

@@ -87,7 +87,7 @@ Todas las variables avanzadas, sus valores predeterminados y los ajustes de cach
 
 Consulta [SECURITY.md](../../SECURITY.md) antes de permitir acceso fuera de tu LAN.
 
-Para actualizar dentro del canal beta:
+Para actualizar a una nueva versión:
 
 ```bash
 docker compose pull
@@ -95,4 +95,4 @@ docker compose up -d
 curl http://localhost:8001/health/ready
 ```
 
-Haz una copia del volumen antes de cambiar de versión beta y fija `BRIDGE_IMAGE_TAG` a una versión numerada si no quieres actualizaciones automáticas.
+Haz una copia del volumen antes de actualizar y fija `BRIDGE_IMAGE_TAG` a una versión numerada si no quieres actualizaciones automáticas.
