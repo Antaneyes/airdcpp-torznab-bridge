@@ -2,6 +2,20 @@
 
 All notable changes are documented here. This project follows semantic versioning.
 
+## [2.0.1] - 2026-12-19
+
+### Added
+
+- `DOWNLOAD_SEARCH_TIMEOUT` setting (default `30` s, `2..120`) to separate download source lookup / directory preparation timeouts from Torznab `SEARCH_TIMEOUT` (#14).
+- `SEASON_INSPECT_CONCURRENCY` setting (default `3`, `1..16`) and higher upper bounds for `SEASON_INSPECT_MAX` (up to `200`) and `SEASON_INSPECT_TIMEOUT` (up to `120` s) (#13).
+
+### Fixed
+
+- Single-file TTH downloads now send `file_type: "tth"` in AirDC++ hub searches and log missing release IDs in `/api/v2/torrents/add` (#9).
+- Single-file downloads now respect `SAVE_PATH` by sending `target_directory` to AirDC++ (#10).
+- Season folder validation now ignores episode `0` specials (`2x00` / `S02E00`) when checking sequential episodes `1..N` (#11).
+- Extended common technical suffix source detection with `BDRip`, `BRRip`, `Remux`, and `DVDRip` (#12).
+
 ## [2.0.0] - 2026-12-01
 
 ### Changed
