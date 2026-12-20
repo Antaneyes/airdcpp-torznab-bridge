@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.main import create_app
-from app.models import SearchResult
+from app.models import DownloadRecord, SearchResult
 
 
 def settings(tmp_path, **overrides):
@@ -147,7 +147,8 @@ def test_qbittorrent_contract_and_download_lifecycle(tmp_path):
             magnet = f"magnet:?xt=urn:btih:{release.release_id}&dn=Movie.mkv"
             assert client.post("/api/v2/torrents/add", data={"urls": magnet, "category": "radarr"}).status_code == 200
             info = client.get("/api/v2/torrents/info", params={"category": "radarr"}).json()
-            assert info[0]["state"] == "uploading"
+            assert info[0]["state"] == "pausedUP"
+            assert info[0]["ratio_limit"] == info[0]["ratio"]
             assert info[0]["completed"] == 100
             assert info[0]["completion_on"] == 10
             assert info[0]["ratio"] == 1.5
@@ -320,3 +321,71 @@ def test_uppercase_infohash_is_normalized_across_endpoints(tmp_path):
             respx.get("http://airdcpp/api/v1/queue/bundles/0/1000").mock(return_value=httpx.Response(200, json=[]))
             assert len(client.get("/api/v2/torrents/info", params={"hashes": upper_id}).json()) == 1
             assert client.get("/api/v2/torrents/info", params={"hashes": "0" * 40}).json() == []
+
+
+def _bundle_state_app(tmp_path, bundle, **overrides):
+    app = create_app(settings(tmp_path, **overrides))
+    record = DownloadRecord(
+        download_id="b" * 40, release_id="b" * 40, bundle_id="88", category="sonarr", name="Show S01", added_on=1
+    )
+    respx.get("http://airdcpp/api/v1/queue/bundles/0/1000").mock(
+        return_value=httpx.Response(200, json=[{"id": 88, "name": "Show S01", "size": 1000, **bundle}])
+    )
+    return app, record
+
+
+async def _store(app, record):
+    await app.state.repository.save_release(SearchResult(release_id=record.release_id, name=record.name, size=1000))
+    await app.state.repository.save_download(record)
+
+
+@respx.mock
+def test_completed_download_is_paused_with_reached_ratio_so_arr_can_move(tmp_path):
+    app, record = _bundle_state_app(
+        tmp_path, {"downloaded_bytes": 1000, "status": {"downloaded": True, "completed": True}, "time_finished": 5}
+    )
+    with TestClient(app) as client:
+        asyncio.run(_store(app, record))
+        (item,) = client.get("/api/v2/torrents/info").json()
+        assert item["state"] == "pausedUP"
+        assert item["progress"] == 1.0
+        assert item["ratio"] == item["ratio_limit"] == 1.5
+        assert item["seeding_time_limit"] == item["inactive_seeding_time_limit"] == -1
+
+
+@respx.mock
+def test_completed_seeding_keeps_legacy_uploading_state(tmp_path):
+    app, record = _bundle_state_app(
+        tmp_path, {"downloaded_bytes": 1000, "status": {"completed": True}}, completed_seeding=True
+    )
+    with TestClient(app) as client:
+        asyncio.run(_store(app, record))
+        (item,) = client.get("/api/v2/torrents/info").json()
+        assert item["state"] == "uploading"
+        assert item["ratio_limit"] == -1
+
+
+@respx.mock
+def test_download_is_not_completed_until_airdcpp_validates_the_bundle(tmp_path):
+    # 99,95 % descargado y AirDC++ aún validando: no es "terminado" (antes bastaba >= 0,999).
+    app, record = _bundle_state_app(
+        tmp_path, {"downloaded_bytes": 1000, "status": {"downloaded": True, "completed": False}}
+    )
+    with TestClient(app) as client:
+        asyncio.run(_store(app, record))
+        (item,) = client.get("/api/v2/torrents/info").json()
+        assert item["state"] == "downloading"
+        assert item["ratio_limit"] == -2
+
+
+@respx.mock
+def test_without_status_flag_only_full_progress_is_completed(tmp_path):
+    app, record = _bundle_state_app(tmp_path, {"downloaded_bytes": 9995})
+    respx.get("http://airdcpp/api/v1/queue/bundles/0/1000").mock(
+        return_value=httpx.Response(
+            200, json=[{"id": 88, "name": "Show S01", "size": 10000, "downloaded_bytes": 9995, "status": {}}]
+        )
+    )
+    with TestClient(app) as client:
+        asyncio.run(_store(app, record))
+        assert client.get("/api/v2/torrents/info").json()[0]["state"] == "downloading"

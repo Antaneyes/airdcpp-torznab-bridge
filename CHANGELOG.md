@@ -2,6 +2,13 @@
 
 All notable changes are documented here. This project follows semantic versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- Completed downloads were reported to Arr as `uploading` (seeding) with no ratio limit, so Radarr/Sonarr/Lidarr always copied (or hardlinked) the files instead of moving them and never removed the download, even with *Remove Completed* enabled. They are now reported as `pausedUP` with `ratio_limit` equal to the virtual `COMPLETED_RATIO`, which is what Arr requires to move and remove (`CanMoveFiles`/`CanBeRemoved`). The previous behaviour is available with `COMPLETED_SEEDING=true`.
+- A download is now complete only when AirDC++ reports the bundle as `completed` (files in place and validated). Previously 99.9 % progress was enough, which could mark a large bundle as finished with tens of MB still pending.
+
 ## [2.0.1] - 2026-12-19
 
 ### Added

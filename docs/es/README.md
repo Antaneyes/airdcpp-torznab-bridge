@@ -72,6 +72,7 @@ Si `SAVE_PATH` no coincide con la ruta visible en Arr, crea un Remote Path Mappi
 - `DOWNLOAD_CATEGORIES`: categorías aceptadas, separadas por comas.
 - `PUBLIC_URL`: URL del bridge usada en enlaces de descarga.
 - `AIRDCPP_WEB_URL`: activa enlaces navegables a carpetas de AirDC++.
+- `COMPLETED_SEEDING`: con `false` (predeterminado) las descargas terminadas se anuncian como `pausedUP` con el ratio alcanzado, y Arr puede **moverlas** y retirarlas; con `true`, como `uploading`, y Arr copia o crea enlaces duros y las deja en AirDC++ (siguen compartidas).
 - `ALLOW_FILE_DELETE`: permite borrar datos solo cuando Arr lo solicita expresamente; predeterminado `false`.
 - `ALLOW_INSECURE`: desactiva la autenticación; úsalo solo para pruebas en redes aisladas.
 

@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     public_url: str = ""
     airdcpp_web_url: str = ""
     completed_ratio: float = Field(default=1.5, ge=0)
+    completed_seeding: bool = False
     allow_file_delete: bool = False
 
     search_timeout: float = Field(default=10.0, ge=2.0, le=60.0)
