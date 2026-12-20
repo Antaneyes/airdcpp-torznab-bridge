@@ -59,6 +59,8 @@ def test_album_match_requires_word_boundaries_and_known_prefix():
     assert album_match_position("Metallica", "Metallica - Metallica (Remastered)", "Metallica") == 0
     assert album_match_position("Metallica", "1991 - Metallica", "Metallica") == 1
     assert album_match_position("Motomami", "MOTOMAMI Deluxe", "Rosalía") == 0
+    assert album_match_position("Hybrid Theory", "Hybrid Theory Live Around The World", "Linkin Park") is None
+    assert album_match_position("Hybrid Theory", "Hybrid Theory (Live at Download 2014)", "Linkin Park") == 0
 
 
 def test_artist_matches_name_path_articles_and_compact_names():
@@ -76,6 +78,19 @@ def test_display_name_adds_artist_year_and_codec_safely():
     assert display_name("Back in Black", "AC/DC", "MP3") == "AC DC - Back in Black [MP3]"
     assert display_name("Pearl Jam - Ten [FLAC]", "Pearl Jam", "MP3") == "Pearl Jam - Ten [FLAC]"
     assert display_name("Ten (2009 Remaster)", "Pearl Jam", None) == "Pearl Jam - Ten (2009 Remaster)"
+    # Casos vistos en hubs reales (prueba del 2026-12-20)
+    assert display_name("0242 - Deep Purple - 1972 - Machine Head", "Deep Purple", None) == (
+        "Deep Purple - Machine Head (1972)"
+    )
+    assert display_name("1986 - Metallica - Master of Puppets (Remastered)", "Metallica", "FLAC") == (
+        "Metallica - Master of Puppets (Remastered) (1986) [FLAC]"
+    )
+    assert display_name("01. Linkin Park - Hybrid Theory (2000)", "Linkin Park", "FLAC") == (
+        "Linkin Park - Hybrid Theory (2000) [FLAC]"
+    )
+    assert display_name("Metallica - 1986 - Master Of Puppets [Japan Edition]", "Metallica", "FLAC") == (
+        "Metallica - Master Of Puppets (1986) [Japan Edition] [FLAC]"
+    )
 
 
 def test_codec_from_files_counts_tracks_and_videos():

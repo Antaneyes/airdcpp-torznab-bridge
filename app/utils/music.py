@@ -19,14 +19,15 @@ from app.utils.text import normalize_text
 # "Simon & Garfunkel" / "Simon and Garfunkel").
 _LOOSE_STOPWORDS = frozenset({"the", "and"})
 _YEAR_RE = re.compile(r"^(?:19|20)\d{2}$")
-_LEADING_YEAR_RE = re.compile(r"^[\[(]?((?:19|20)\d{2})[\])]?\s*[-._ ]\s*(.+)$")
+_NUMBER_PART_RE = re.compile(r"^[\[(]?(\d{1,4})[\])]?\.?$")
+_LEADING_INDEX_RE = re.compile(r"^\d{1,3}[.)]\s+")
 _INVALID_NAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 
 # Palabras que pueden seguir al título del álbum sin que sea otro álbum distinto.
 _ALBUM_BOUNDARY_WORDS = frozenset(
     {
         "deluxe", "edition", "edicion", "remaster", "remastered", "remasterizado", "expanded", "anniversary",
-        "special", "limited", "bonus", "reissue", "live", "ep", "single", "lp", "vinyl", "vinilo", "cd", "cd1",
+        "special", "limited", "bonus", "reissue", "ep", "single", "lp", "vinyl", "vinilo", "cd", "cd1",
         "cd2", "disc", "disco", "web", "flac", "mp3", "aac", "m4a", "alac", "ogg", "opus", "wav", "ape", "wv",
         "lossless", "320", "320kbps", "256", "256kbps", "192", "v0", "v2", "vbr", "cbr", "kbps", "16bit", "24bit",
         "hi", "hires", "mqa", "sacd", "dsd", "mono", "stereo", "japan", "jp", "us", "uk", "eu", "cat", "scene",
@@ -202,22 +203,41 @@ def codec_from_files(names: list[str]) -> tuple[str | None, int, int]:
     return label, sum(counts.values()), videos
 
 
+def _is_artist(value: str, artist: str) -> bool:
+    words, phrase = loose_words(value), loose_words(artist)
+    return bool(phrase) and (words == phrase or "".join(words) == "".join(phrase))
+
+
 def display_name(folder_name: str, artist: str | None, codec: str | None) -> str:
     """Nombre que verá Lidarr: "Artista - Álbum (Año) [Códec]".
 
-    - Si la carpeta no empieza por "Artista - ", se antepone, y un año al
-      principio ("1991 - Metallica") pasa al final entre paréntesis.
-    - Si el nombre no declara el códec y se conoce por la lista de ficheros, se
-      añade entre corchetes.
-    - Se quitan los caracteres que AirDC++ no admite en el nombre de destino para
-      que la ruta que se informa al cliente coincida con la carpeta descargada.
+    Con artista conocido se quitan del principio los bloques separados por " - " que
+    sean números (orden, catálogo o año) o el propio artista, y se antepone el artista:
+    "0242 - Deep Purple - 1972 - Machine Head" -> "Deep Purple - Machine Head (1972)".
+    Si el nombre no declara el códec y se conoce por la lista de ficheros, se añade
+    entre corchetes. Se quitan los caracteres que AirDC++ no admite en el nombre de
+    destino para que la ruta que se informa al cliente coincida con la carpeta descargada.
     """
     name = " ".join(folder_name.split())
-    if artist and split_artist_prefix(name, artist) is None:
-        leading_year = _LEADING_YEAR_RE.match(name)
-        if leading_year:
-            name = f"{leading_year.group(2)} ({leading_year.group(1)})"
-        name = f"{artist} - {name}"
+    if artist:
+        parts = _ARTIST_SEPARATOR_RE.split(name)
+        year = None
+        while len(parts) > 1:
+            head = _LEADING_INDEX_RE.sub("", parts[0].strip())
+            number = _NUMBER_PART_RE.match(head)
+            if number:
+                if _YEAR_RE.match(number.group(1)) and year is None:
+                    year = number.group(1)
+                parts.pop(0)
+            elif _is_artist(head, artist):
+                parts.pop(0)
+            else:
+                break
+        rest = " - ".join(parts)
+        if year and year not in normalize_text(rest).split():
+            bracket = rest.find(" [")
+            rest = f"{rest[:bracket]} ({year}){rest[bracket:]}" if bracket > 0 else f"{rest} ({year})"
+        name = f"{artist} - {rest}"
     if codec and not codec_in_name(name):
         name = f"{name} [{codec}]"
     cleaned = " ".join(_INVALID_NAME_CHARS_RE.sub(" ", name).split()).strip(".")
