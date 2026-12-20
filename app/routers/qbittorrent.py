@@ -109,7 +109,7 @@ async def _refresh(request: Request, category: str | None = None) -> list[Downlo
                 completed = progress >= 1.0
             record.size = size
             record.downloaded = downloaded
-            record.progress = min(1.0, progress)
+            record.progress = 1.0 if completed else min(0.999, progress)
             record.speed = int(float(bundle.get("speed", 0)))
             record.eta = int(float(bundle.get("seconds_left", 8640000)))
             record.name = str(bundle.get("name", record.name))
@@ -181,9 +181,10 @@ def _qbit_item(record: DownloadRecord, save_path: str, ratio: float, seeding: bo
         "uploaded": uploaded,
         "ratio": ratio if completed else 0.0,
         # -2 = límite global, -1 = sin límite. Al terminar, el límite por descarga es el
-        # propio ratio virtual: Arr lo da por alcanzado sin depender de las preferencias.
-        "ratio_limit": (-1 if seeding else ratio) if completed else -2,
-        "seeding_time_limit": -1 if completed else -2,
+        # propio ratio virtual (o seeding_time_limit=0 si COMPLETED_RATIO=0): Arr lo da
+        # por alcanzado sin depender de las preferencias globales.
+        "ratio_limit": (-1 if seeding or ratio <= 0 else ratio) if completed else -2,
+        "seeding_time_limit": (0 if not seeding and ratio <= 0 else -1) if completed else -2,
         "inactive_seeding_time_limit": -1 if completed else -2,
         "seeding_time": 0,
     }

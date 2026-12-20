@@ -252,3 +252,61 @@ def test_audio_category_without_music_returns_no_video_results(tmp_path):
         response = client.get("/torznab/api", params={"t": "search", "q": "Metallica", "cat": "3000"})
         assert response.status_code == 200
         assert "<item>" not in response.text
+
+
+def test_music_build_results_skips_unnavigable_dedups_cid_and_generic_parent(tmp_path):
+    app = create_app(settings(tmp_path, search_min_accepted_results=1))
+    filelist_opens = []
+    with respx.mock:
+        respx.post("http://airdcpp/api/v1/search").mock(return_value=httpx.Response(200, json={"id": 11}))
+        respx.post("http://airdcpp/api/v1/search/11/hub_search").mock(return_value=httpx.Response(204))
+        respx.get("http://airdcpp/api/v1/search/11/results/0/1000").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    directory(1, "Master of Puppets", "/Musica/FLAC/Master of Puppets/", cid="CID1"),
+                    directory(2, "Master of Puppets Deluxe", "/Musica/FLAC/Master of Puppets Deluxe/", cid="CID1"),
+                    {
+                        "id": 3,
+                        "name": "Master of Puppets Missing Source",
+                        "path": "",
+                        "size": 300 * MB,
+                        "type": {"id": "directory"},
+                    },
+                ],
+            )
+        )
+        respx.delete("http://airdcpp/api/v1/search/11").mock(return_value=httpx.Response(204))
+        respx.get("http://airdcpp/api/v1/filelists").mock(return_value=httpx.Response(200, json=[]))
+
+        def open_filelist(request):
+            filelist_opens.append(request.content.decode())
+            return httpx.Response(200, json={"id": "CID1"})
+
+        respx.post("http://airdcpp/api/v1/filelists").mock(side_effect=open_filelist)
+        respx.get("http://airdcpp/api/v1/filelists/CID1").mock(
+            return_value=httpx.Response(
+                200,
+                json={"state": {"id": "loaded"}, "location": {"path": "/Musica/FLAC/Master of Puppets/"}},
+            )
+        )
+        respx.get("http://airdcpp/api/v1/filelists/CID1/items/0/1000").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "list_path": "/Musica/FLAC/Master of Puppets/",
+                    "items": [{"name": "01 - Battery.flac", "size": 30 * MB, "type": {"id": "file"}}],
+                },
+            )
+        )
+        respx.delete("http://airdcpp/api/v1/filelists/CID1").mock(return_value=httpx.Response(204))
+
+        with TestClient(app) as client:
+            response = client.get("/torznab/api", params={"t": "music", "q": "Master of Puppets", "cat": "3000"})
+            assert response.status_code == 200
+            text = response.text
+            assert "FLAC - Master of Puppets" not in text
+            assert "<title>Master of Puppets [FLAC]</title>" in text
+            assert "Missing Source" not in text
+            # Solo se inspecciona una carpeta por CID.
+            assert len(filelist_opens) == 1

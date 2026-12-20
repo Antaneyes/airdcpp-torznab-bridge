@@ -106,48 +106,15 @@ class AirDCClient:
                     break
         return list(collected.values())
 
-    async def _search_once(self, query: str, season: int | None, extensions: tuple[str, ...]) -> list[SearchResult]:
+    @asynccontextmanager
+    async def _search_session(self) -> AsyncIterator[str | int]:
         instance_id: str | int | None = None
         try:
             response = await self.http.post(f"{self.settings.airdcpp_url}/api/v1/search", json={}, headers=self.headers)
             response.raise_for_status()
-            instance_id = response.json()["id"]
-            assert instance_id is not None
-            query_data: dict[str, object] = {"pattern": query}
-            if season is not None:
-                # Los ficheros descendientes permiten demostrar que una carpeta
-                # generica contiene realmente la temporada solicitada.
-                query_data.update(size_min=50 * 1024 * 1024)
-
-            inspected_folders: set[tuple[str, str]] = set()
-            if season is not None:
-                # En una busqueda amplia, los episodios individuales pueden
-                # agotar el limite de resultados del protocolo ADC y ocultar la
-                # carpeta que contiene la temporada. AirDC permite pedir solo
-                # directorios, que son los candidatos mas utiles para Sonarr.
-                directory_query = {**query_data, "file_type": "directory"}
-                dir_raw = await self._collect_search_results(instance_id, directory_query)
-                raw = await self._inspect_ambiguous_season_folders(dir_raw, query, season, inspected_folders)
-                converted = self._convert_results(raw, query, season, extensions)
-                if converted:
-                    logger.info(
-                        "Temporada S%02d resuelta priorizando carpetas: resultados=%d",
-                        season,
-                        len(converted),
-                    )
-                    return converted
-                if dir_raw and len(inspected_folders) < self.settings.season_inspect_max:
-                    # El hub soportó file_type="directory" y ya inspeccionamos todas
-                    # las carpetas candidatas; evitar un segundo hub_search evita
-                    # chocar con el anti-flood del hub durante todo search_timeout.
-                    return []
-
-            raw = await self._collect_search_results(instance_id, query_data)
-            if season is not None:
-                raw = await self._inspect_ambiguous_season_folders(raw, query, season, inspected_folders)
-            return self._convert_results(raw, query, season, extensions)
-        except (httpx.HTTPError, KeyError, ValueError) as exc:
-            raise AirDCError(f"Falló la búsqueda '{query}': {exc}") from exc
+            created_id: str | int = response.json()["id"]
+            instance_id = created_id
+            yield created_id
         finally:
             if instance_id is not None:
                 try:
@@ -157,6 +124,45 @@ class AirDCClient:
                 except httpx.HTTPError:
                     logger.warning("No se pudo eliminar la búsqueda AirDC++ %s", instance_id)
 
+    async def _search_once(self, query: str, season: int | None, extensions: tuple[str, ...]) -> list[SearchResult]:
+        try:
+            async with self._search_session() as instance_id:
+                query_data: dict[str, object] = {"pattern": query}
+                if season is not None:
+                    # Los ficheros descendientes permiten demostrar que una carpeta
+                    # generica contiene realmente la temporada solicitada.
+                    query_data.update(size_min=50 * 1024 * 1024)
+
+                inspected_folders: set[tuple[str, str]] = set()
+                if season is not None:
+                    # En una busqueda amplia, los episodios individuales pueden
+                    # agotar el limite de resultados del protocolo ADC y ocultar la
+                    # carpeta que contiene la temporada. AirDC permite pedir solo
+                    # directorios, que son los candidatos mas utiles para Sonarr.
+                    directory_query = {**query_data, "file_type": "directory"}
+                    dir_raw = await self._collect_search_results(instance_id, directory_query)
+                    raw = await self._inspect_ambiguous_season_folders(dir_raw, query, season, inspected_folders)
+                    converted = self._convert_results(raw, query, season, extensions)
+                    if converted:
+                        logger.info(
+                            "Temporada S%02d resuelta priorizando carpetas: resultados=%d",
+                            season,
+                            len(converted),
+                        )
+                        return converted
+                    if dir_raw and len(inspected_folders) < self.settings.season_inspect_max:
+                        # El hub soportó file_type="directory" y ya inspeccionamos todas
+                        # las carpetas candidatas; evitar un segundo hub_search evita
+                        # chocar con el anti-flood del hub durante todo search_timeout.
+                        return []
+
+                raw = await self._collect_search_results(instance_id, query_data)
+                if season is not None:
+                    raw = await self._inspect_ambiguous_season_folders(raw, query, season, inspected_folders)
+                return self._convert_results(raw, query, season, extensions)
+        except (httpx.HTTPError, KeyError, ValueError) as exc:
+            raise AirDCError(f"Falló la búsqueda '{query}': {exc}") from exc
+
     async def search_directories(self, pattern: str) -> list[dict]:
         """Busca solo carpetas y devuelve los resultados crudos de AirDC++.
 
@@ -164,25 +170,13 @@ class AirDCClient:
         una carpeta superior) se necesita para validar y nombrar el resultado.
         """
         async with self.search_semaphore:
-            instance_id: str | int | None = None
             try:
-                response = await self.http.post(
-                    f"{self.settings.airdcpp_url}/api/v1/search", json={}, headers=self.headers
-                )
-                response.raise_for_status()
-                created_id: str | int = response.json()["id"]
-                instance_id = created_id
-                return await self._collect_search_results(created_id, {"pattern": pattern, "file_type": "directory"})
+                async with self._search_session() as instance_id:
+                    return await self._collect_search_results(
+                        instance_id, {"pattern": pattern, "file_type": "directory"}
+                    )
             except (httpx.HTTPError, KeyError, ValueError) as exc:
                 raise AirDCError(f"Falló la búsqueda '{pattern}': {exc}") from exc
-            finally:
-                if instance_id is not None:
-                    try:
-                        await self.http.delete(
-                            f"{self.settings.airdcpp_url}/api/v1/search/{instance_id}", headers=self.headers
-                        )
-                    except httpx.HTTPError:
-                        logger.warning("No se pudo eliminar la búsqueda AirDC++ %s", instance_id)
 
     async def open_filelist_ids(self) -> set[str] | None:
         try:
@@ -192,33 +186,38 @@ class AirDCClient:
         except (httpx.HTTPError, ValueError):
             return None
 
-    async def folder_items(self, folder: dict, open_cids: set[str] | None = None) -> list[dict] | None:
-        """Lista el contenido de una carpeta remota con una lista parcial.
-
-        Reutiliza la lista si ya está abierta (y la deja en su ruta original) o
-        abre una parcial solo de esa carpeta y la cierra al terminar. Devuelve
-        None si no se puede inspeccionar.
-        """
-        users = folder.get("users")
-        user = users.get("user", {}) if isinstance(users, dict) else {}
-        cid = str(user.get("cid") or "")
-        hub_url = str(user.get("hub_url") or "")
-        root_path = str(folder.get("path") or "")
-        if not cid or not hub_url or not root_path:
-            return None
+    @asynccontextmanager
+    async def _filelist_session(
+        self, cid: str, hub_url: str, root_path: str, open_cids: set[str] | None = None
+    ) -> AsyncIterator[tuple[bool, list[bool], str]]:
+        """Abre o reutiliza una lista remota en ``root_path`` y la restaura/cierra al salir."""
         async with self._filelist_lock(cid):
             opened = False
             original_path = ""
+            restore_needed = [False]
             try:
                 if open_cids is None:
-                    open_cids = await self.open_filelist_ids() or set()
-                is_open = cid in open_cids
+                    existing = await self.http.get(
+                        f"{self.settings.airdcpp_url}/api/v1/filelists", headers=self.headers
+                    )
+                    existing.raise_for_status()
+                    is_open = any(str(value.get("id")) == cid for value in existing.json())
+                else:
+                    is_open = cid in open_cids
                 if is_open:
                     if not await self._wait_filelist(cid):
-                        return None
+                        yield False, restore_needed, original_path
+                        return
                     original_path = await self._filelist_path(cid)
                     if original_path != root_path:
                         await self._change_filelist_directory(cid, root_path)
+                        restore_needed[0] = True
+                    logger.info(
+                        "Reutilizando lista abierta cid=%s ruta_inicial=%r ruta_inspeccion=%r",
+                        cid,
+                        original_path,
+                        root_path,
+                    )
                 else:
                     response = await self.http.post(
                         f"{self.settings.airdcpp_url}/api/v1/filelists",
@@ -226,15 +225,14 @@ class AirDCClient:
                         headers=self.headers,
                     )
                     if response.status_code == 409:
-                        return None
+                        yield False, restore_needed, original_path
+                        return
                     response.raise_for_status()
                     opened = True
                     if not await self._wait_filelist(cid, root_path):
-                        return None
-                return await self._filelist_items(cid, root_path)
-            except (AirDCError, httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-                logger.info("No se pudo inspeccionar la carpeta %r: %s", folder.get("name"), exc)
-                return None
+                        yield False, restore_needed, original_path
+                        return
+                yield True, restore_needed, original_path
             finally:
                 if opened:
                     try:
@@ -243,11 +241,30 @@ class AirDCClient:
                         )
                     except httpx.HTTPError:
                         logger.warning("No se pudo cerrar la lista parcial %s", cid)
-                elif original_path and original_path != root_path:
+                elif restore_needed[0] and original_path:
                     try:
                         await self._change_filelist_directory(cid, original_path)
+                        logger.info("Lista cid=%s restaurada en %r", cid, original_path)
                     except (AirDCError, httpx.HTTPError):
                         logger.warning("No se pudo restaurar la lista cid=%s en %r", cid, original_path)
+
+    async def folder_items(self, folder: dict, open_cids: set[str] | None = None) -> list[dict] | None:
+        """Lista el contenido de una carpeta remota con una lista parcial."""
+        users = folder.get("users")
+        user = users.get("user", {}) if isinstance(users, dict) else {}
+        cid = str(user.get("cid") or "")
+        hub_url = str(user.get("hub_url") or "")
+        root_path = str(folder.get("path") or "")
+        if not cid or not hub_url or not root_path:
+            return None
+        try:
+            async with self._filelist_session(cid, hub_url, root_path, open_cids) as (ready, _, _):
+                if not ready:
+                    return None
+                return await self._filelist_items(cid, root_path)
+        except (AirDCError, httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+            logger.info("No se pudo inspeccionar la carpeta %r: %s", folder.get("name"), exc)
+            return None
 
     async def _collect_search_results(self, instance_id: str | int, query_data: dict[str, object]) -> list[dict]:
         response = await self.http.post(
@@ -481,14 +498,7 @@ class AirDCClient:
                 break
 
         semaphore = asyncio.Semaphore(self.settings.season_inspect_concurrency)
-        open_cids: set[str] | None = None
-        if candidates:
-            try:
-                existing = await self.http.get(f"{self.settings.airdcpp_url}/api/v1/filelists", headers=self.headers)
-                existing.raise_for_status()
-                open_cids = {str(value.get("id")) for value in existing.json() if value.get("id") is not None}
-            except (httpx.HTTPError, ValueError):
-                open_cids = None
+        open_cids = await self.open_filelist_ids() if candidates else None
 
         async def inspect(item: dict) -> dict | None:
             async with semaphore:
@@ -516,44 +526,14 @@ class AirDCClient:
         if not cid or not hub_url or not root_path:
             return None
 
-        async with self._filelist_lock(cid):
-            opened = False
-            original_path = ""
-            restore_needed = False
-            try:
-                if open_cids is None:
-                    existing = await self.http.get(
-                        f"{self.settings.airdcpp_url}/api/v1/filelists", headers=self.headers
-                    )
-                    existing.raise_for_status()
-                    is_open = any(str(value.get("id")) == cid for value in existing.json())
-                else:
-                    is_open = cid in open_cids
-                if is_open:
-                    if not await self._wait_filelist(cid):
-                        return None
-                    original_path = await self._filelist_path(cid)
-                    if original_path != root_path:
-                        await self._change_filelist_directory(cid, root_path)
-                        restore_needed = True
-                    logger.info(
-                        "Reutilizando lista abierta cid=%s ruta_inicial=%r ruta_inspeccion=%r",
-                        cid,
-                        original_path,
-                        root_path,
-                    )
-                else:
-                    response = await self.http.post(
-                        f"{self.settings.airdcpp_url}/api/v1/filelists",
-                        json={"user": {"cid": cid, "hub_url": hub_url}, "directory": root_path},
-                        headers=self.headers,
-                    )
-                    if response.status_code == 409:
-                        return None
-                    response.raise_for_status()
-                    opened = True
-                    if not await self._wait_filelist(cid, root_path):
-                        return None
+        try:
+            async with self._filelist_session(cid, hub_url, root_path, open_cids) as (
+                ready,
+                restore_needed,
+                original_path,
+            ):
+                if not ready:
+                    return None
                 items = await self._filelist_items(cid, root_path)
 
                 # Si existe una subcarpeta de temporada, se descarga esa ruta y no
@@ -571,7 +551,7 @@ class AirDCClient:
                 target_path = str((target or folder).get("path") or root_path)
                 if target:
                     await self._change_filelist_directory(cid, target_path)
-                    restore_needed = restore_needed or bool(original_path and original_path != target_path)
+                    restore_needed[0] = restore_needed[0] or bool(original_path and original_path != target_path)
                     items = await self._filelist_items(cid, target_path)
 
                 all_videos = [
@@ -625,23 +605,9 @@ class AirDCClient:
                     "_download_via_filelist": not mixed_root,
                     "_selected_files": selected_files,
                 }
-            except (AirDCError, httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-                logger.info("No se pudo inspeccionar la carpeta %r: %s", folder.get("name"), exc)
-                return None
-            finally:
-                if opened:
-                    try:
-                        await self.http.delete(
-                            f"{self.settings.airdcpp_url}/api/v1/filelists/{cid}", headers=self.headers
-                        )
-                    except httpx.HTTPError:
-                        logger.warning("No se pudo cerrar la lista parcial %s", cid)
-                elif restore_needed and original_path:
-                    try:
-                        await self._change_filelist_directory(cid, original_path)
-                        logger.info("Lista cid=%s restaurada en %r", cid, original_path)
-                    except (AirDCError, httpx.HTTPError):
-                        logger.warning("No se pudo restaurar la lista cid=%s en %r", cid, original_path)
+        except (AirDCError, httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+            logger.info("No se pudo inspeccionar la carpeta %r: %s", folder.get("name"), exc)
+            return None
 
     async def _wait_filelist(self, cid: str, expected_path: str | None = None) -> bool:
         deadline = time.monotonic() + self.settings.season_inspect_timeout

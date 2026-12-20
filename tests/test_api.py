@@ -375,6 +375,7 @@ def test_download_is_not_completed_until_airdcpp_validates_the_bundle(tmp_path):
         asyncio.run(_store(app, record))
         (item,) = client.get("/api/v2/torrents/info").json()
         assert item["state"] == "downloading"
+        assert item["progress"] == 0.999
         assert item["ratio_limit"] == -2
 
 
@@ -389,3 +390,19 @@ def test_without_status_flag_only_full_progress_is_completed(tmp_path):
     with TestClient(app) as client:
         asyncio.run(_store(app, record))
         assert client.get("/api/v2/torrents/info").json()[0]["state"] == "downloading"
+
+
+@respx.mock
+def test_completed_zero_ratio_sets_zero_seeding_time_limit(tmp_path):
+    app, record = _bundle_state_app(
+        tmp_path,
+        {"downloaded_bytes": 1000, "status": {"completed": True}},
+        completed_ratio=0.0,
+    )
+    with TestClient(app) as client:
+        asyncio.run(_store(app, record))
+        (item,) = client.get("/api/v2/torrents/info").json()
+        assert item["state"] == "pausedUP"
+        assert item["ratio"] == 0.0
+        assert item["ratio_limit"] == -1
+        assert item["seeding_time_limit"] == 0

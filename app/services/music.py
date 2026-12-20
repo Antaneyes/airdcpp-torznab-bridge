@@ -38,6 +38,29 @@ from app.utils.text import normalize_text, strip_diacritics
 
 MIN_ALBUM_SIZE = 5 * 1024 * 1024
 MAX_ALBUM_SIZE = 20 * 1024 * 1024 * 1024
+_GENERIC_PARENT_DIRS = frozenset(
+    {
+        "music",
+        "musica",
+        "audio",
+        "flac",
+        "mp3",
+        "lossless",
+        "albums",
+        "album",
+        "discografia",
+        "discography",
+        "downloads",
+        "descargas",
+        "share",
+        "shared",
+        "media",
+        "torrent",
+        "torrents",
+        "airdcpp",
+        "dc",
+    }
+)
 logger = logging.getLogger(__name__)
 
 
@@ -172,8 +195,26 @@ class MusicSearchService:
         return accepted
 
     async def _build_results(self, items: list[dict], query: str | None, artist: str | None) -> list[SearchResult]:
-        to_inspect = [item for item in items if not codec_in_name(str(item.get("name") or ""))]
-        to_inspect = to_inspect[: self.settings.music_inspect_max]
+        navigable: list[tuple[dict, str, str, str]] = []
+        for item in items:
+            users = item.get("users")
+            user = users.get("user", {}) if isinstance(users, dict) else {}
+            cid = str(user.get("cid") or "")
+            hub_url = str(user.get("hub_url") or "")
+            path = str(item.get("path") or "")
+            if cid and hub_url and path:
+                navigable.append((item, cid, hub_url, path))
+
+        to_inspect: list[dict] = []
+        seen_cids: set[str] = set()
+        for item, cid, _, _ in navigable:
+            if codec_in_name(str(item.get("name") or "")) or cid in seen_cids:
+                continue
+            seen_cids.add(cid)
+            to_inspect.append(item)
+            if len(to_inspect) >= self.settings.music_inspect_max:
+                break
+
         inspected: dict[int, tuple[str | None, int, int] | None] = {}
         if to_inspect:
             open_cids = await self.airdcpp.open_filelist_ids()
@@ -197,7 +238,7 @@ class MusicSearchService:
                 inspected[id(item)] = info
 
         results: list[SearchResult] = []
-        for item in items:
+        for item, cid, hub_url, path in navigable:
             info = inspected.get(id(item))
             codec = None
             if info is not None:
@@ -206,20 +247,16 @@ class MusicSearchService:
                     logger.info("Musica: descartada %r (contiene video)", item.get("name"))
                     continue
             name = str(item.get("name") or "")
-            path = str(item.get("path") or "")
             shown_artist = artist
             if not shown_artist:
                 # Sin artista pedido (búsqueda libre), la carpeta superior suele serlo
-                # cuando el nombre del álbum no lo incluye ("Artista/Álbum").
+                # cuando el nombre del álbum no lo incluye ("Artista/Álbum"), salvo
+                # carpetas contenedoras genéricas ("Musica", "FLAC", "Downloads"...).
                 parents = path_segments(path)[:-1]
-                if parents and " - " not in name:
+                if parents and " - " not in name and normalize_text(parents[-1]) not in _GENERIC_PARENT_DIRS:
                     shown_artist = parents[-1]
-            users = item.get("users")
-            user = users.get("user", {}) if isinstance(users, dict) else {}
-            cid = str(user.get("cid") or "") or None
-            hub_url = str(user.get("hub_url") or "") or None
             size = int(float(item.get("size", 0) or 0))
-            identity = f"music:{cid or ''}:{normalize_text(path or name)}:{size}"
+            identity = f"music:{cid}:{normalize_text(path or name)}:{size}"
             hits = int(item.get("hits", 0) or 0)
             results.append(
                 SearchResult(
@@ -233,12 +270,12 @@ class MusicSearchService:
                     published_at=max(0, int(float(item.get("time", 0) or 0))),
                     availability=max(1, hits),
                     source_name=name,
-                    source_path=path or None,
+                    source_path=path,
                     source_cid=cid,
                     source_hub_url=hub_url,
                     # La carpeta exacta del usuario de origen: no se vuelve a buscar
                     # por nombre al descargar (un álbum tiene muchas coincidencias).
-                    download_via_filelist=bool(cid and hub_url and path),
+                    download_via_filelist=True,
                 )
             )
         return results
