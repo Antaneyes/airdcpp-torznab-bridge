@@ -433,6 +433,7 @@ def test_identity_uses_canonical_title_and_keeps_names_without_ids():
         "Mono.Malo.2024.S01.1080p",
         "[HDO] Mono Malo - Temporada 1 [1080p]",
         "Bad Monkey (2024) S01 1080p",
+        "mоno malo (Mono Malo (2024) {Tvdb=408436}) S01",
     ]
     kept = SearchService._apply_identity(
         [_result(n) for n in names], metadata.titles, "tv", metadata, None, None, "408436"
@@ -440,8 +441,9 @@ def test_identity_uses_canonical_title_and_keeps_names_without_ids():
     assert [r.name for r in kept] == [
         "Bad Monkey (2024) S01 1080p WEBDL x265 SPANISH",
         "Bad Monkey (2024).S01.1080p",
-        "[HDO] Bad Monkey (2024) - Temporada 1 [1080p]",
+        "Bad Monkey (2024) - Temporada 1 [1080p]",
         "Bad Monkey (2024) S01 1080p",
+        "Bad Monkey (2024) S01",
     ]
     assert kept[3].source_name is None
     # Sin ID pedido (búsqueda por texto) no se toca nada.

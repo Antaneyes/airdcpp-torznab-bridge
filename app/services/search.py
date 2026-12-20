@@ -498,9 +498,32 @@ def _with_display_title(
         elif following and _YEAR_TOKEN_RE.fullmatch(following):
             head = f"{title} ({following})"
         rest = name[span[1] :]
+        # Lo que va delante del título (etiqueta de grupo, carpeta repetida...) impide que Sonarr lo analice:
+        # se quita, y con él los cierres de los paréntesis/corchetes que abría.
+        rest = _drop_unopened_closers(rest, name[: span[0]])
         renamed = head + (rest if not rest or rest[0] in " ._-[({" else " " + rest)
-        renamed = name[: span[0]] + renamed
     renamed = " ".join(_EXTERNAL_ID_TAG_RE.sub("", renamed).split())
     if not renamed or renamed == name:
         return result
     return result.model_copy(update={"name": renamed, "source_name": result.source_name or name})
+
+
+def _drop_unopened_closers(rest: str, prefix: str) -> str:
+    pending = {")": prefix.count("(") - prefix.count(")"), "]": prefix.count("[") - prefix.count("]")}
+    pending["}"] = prefix.count("{") - prefix.count("}")
+    if not any(count > 0 for count in pending.values()):
+        return rest
+    kept: list[str] = []
+    depth = {")": 0, "]": 0, "}": 0}
+    openers = {"(": ")", "[": "]", "{": "}"}
+    for char in rest:
+        if char in openers:
+            depth[openers[char]] += 1
+        elif char in depth:
+            if depth[char]:
+                depth[char] -= 1
+            elif pending[char] > 0:
+                pending[char] -= 1
+                continue
+        kept.append(char)
+    return "".join(kept)
