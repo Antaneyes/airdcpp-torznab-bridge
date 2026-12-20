@@ -41,6 +41,10 @@ _TITLE_BOUNDARY_RE = re.compile(
     r"|tmdb|imdb|tvdb"
     r")$"
 )
+# Etiquetas de ID externo en nombres compartidos: {tvdb-393542}, {Tvdb=408436}, [tmdbid-603], (imdb-tt0133093)...
+_EXTERNAL_ID_TAG_RE = re.compile(
+    r"\s*[\{\[\(]\s*(tvdb|tmdb|imdb)(?:id)?\s*[-=:\s]\s*(tt\d+|\d+)\s*[\}\]\)]", re.IGNORECASE
+)
 _IGNORED_IDENTITY_WORDS = frozenset({"mkv", "mp4", "avi", "m4v", "mov", "wmv", "mpg", "mpeg"})
 _EXTERNAL_ID_PREFIXES = frozenset({"tmdb", "imdb", "tvdb"})
 _LANGUAGE_NAMES = {
@@ -146,7 +150,65 @@ class SearchService:
             await self.repository.save_releases(results)
             return results
 
-        return await self.cache.get_or_create(key, perform)
+        results = await self.cache.get_or_create(key, perform)
+        # Tras la caché (compartida entre búsquedas por ID y por texto): lo que depende del ID pedido.
+        return self._apply_identity(results, titles, media_type, metadata, imdb_id, tmdb_id, tvdb_id)
+
+    @staticmethod
+    def _apply_identity(
+        results: list[SearchResult],
+        titles: list[str],
+        media_type: str,
+        metadata: MediaMetadata,
+        imdb_id: str | None,
+        tmdb_id: str | None,
+        tvdb_id: str | None,
+    ) -> list[SearchResult]:
+        """Ajusta los resultados al ID que pidió el ARR, que el feed copia en cada resultado.
+
+        - Descarta los que declaran en el nombre otro ID del mismo tipo ({tvdb-393542} si se pidió 480821).
+        - Series pedidas por ID: descarta las que llevan tras el título un año de estreno a más de un año del de la
+          serie (homónimas: «Genesis (2021)» frente a «Genesis» de 2026) y cambia el título localizado por el
+          canónico, sin etiquetas de ID, para que Sonarr las reconozca por el nombre y no solo por el ID
+          (si no, una captura automática acaba en «importBlocked»).
+        """
+        expected = _expected_ids(imdb_id, tmdb_id, tvdb_id)
+        if not expected:
+            return results
+        by_id = media_type == "tv"
+        phrases = _title_phrases(titles) if by_id else []
+        kept: list[SearchResult] = []
+        rejected = {"id": 0, "year": 0}
+        renamed = 0
+        for result in results:
+            if _has_conflicting_id(result.name, expected):
+                rejected["id"] += 1
+                continue
+            if not by_id:
+                kept.append(result)
+                continue
+            span, following = _title_span(result.name, phrases)
+            if (
+                metadata.year
+                and following
+                and _YEAR_TOKEN_RE.fullmatch(following)
+                and abs(int(following) - metadata.year) > 1
+            ):
+                rejected["year"] += 1
+                continue
+            display = _with_display_title(result, metadata.canonical_title, metadata.year, span, following)
+            renamed += display is not result
+            kept.append(display)
+        if any(rejected.values()) or renamed:
+            logger.info(
+                "Identidad por ID %s: entrada=%d salida=%d descartados=%s renombrados=%d",
+                expected,
+                len(results),
+                len(kept),
+                rejected,
+                renamed,
+            )
+        return kept
 
     @staticmethod
     def _filter_and_rank(
@@ -357,3 +419,88 @@ class SearchService:
             if not languages and metadata.original_language == "es":
                 languages.append("Spanish")
             result.languages = languages
+
+
+def _expected_ids(imdb_id: str | None, tmdb_id: str | None, tvdb_id: str | None) -> dict[str, str]:
+    expected: dict[str, str] = {}
+    if imdb_id and imdb_id.strip():
+        value = imdb_id.strip().lower()
+        expected["imdb"] = value if value.startswith("tt") else f"tt{value}"
+    if tmdb_id and tmdb_id.strip().isdigit():
+        expected["tmdb"] = str(int(tmdb_id.strip()))
+    if tvdb_id and tvdb_id.strip().isdigit():
+        expected["tvdb"] = str(int(tvdb_id.strip()))
+    return expected
+
+
+def _has_conflicting_id(name: str, expected: dict[str, str]) -> bool:
+    """True si el nombre declara un ID externo del mismo tipo que el pedido pero distinto."""
+    for match in _EXTERNAL_ID_TAG_RE.finditer(name):
+        kind = match.group(1).lower()
+        if kind not in expected:
+            continue
+        value = match.group(2).lower()
+        if kind == "imdb":
+            value = value if value.startswith("tt") else f"tt{value}"
+        elif value.isdigit():
+            value = str(int(value))
+        if value != expected[kind]:
+            return True
+    return False
+
+
+def _title_phrases(titles: list[str]) -> list[list[str]]:
+    aliases = [_YEAR_TOKEN_RE.sub("", normalize_text(clean_search_pattern(title))).strip() for title in titles]
+    unique = dict.fromkeys(alias for alias in aliases if alias)
+    return sorted((alias.split() for alias in unique), key=len, reverse=True)
+
+
+def _title_span(name: str, phrases: list[list[str]]) -> tuple[tuple[int, int] | None, str | None]:
+    """Posición (en caracteres) del título en las 3 primeras palabras del nombre y la palabra que lo sigue.
+
+    Si esa palabra es un año, la posición lo incluye (y su paréntesis o corchete de cierre).
+    """
+    spans = [(m.group(0), m.start(), m.end()) for m in _WORD_SPAN_RE.finditer(strip_diacritics(name).lower())]
+    words = [span[0] for span in spans]
+    for start in range(min(3, len(words))):
+        for phrase in phrases:
+            end = start + len(phrase)
+            if words[start:end] != phrase:
+                continue
+            following = words[end] if end < len(words) else None
+            stop = spans[end - 1][2]
+            if following and _YEAR_TOKEN_RE.fullmatch(following):
+                stop = spans[end][2]
+                if stop < len(name) and name[stop] in ")]":
+                    stop += 1
+            return (spans[start][1], stop), following
+    return None, None
+
+
+def _with_display_title(
+    result: SearchResult,
+    title: str | None,
+    year: int | None,
+    span: tuple[int, int] | None,
+    following: str | None,
+) -> SearchResult:
+    """Título que reconoce Sonarr: «Título canónico (año de estreno)» + el resto del nombre, sin etiquetas de ID.
+
+    El nombre real queda en ``source_name`` para descargar el elemento exacto.
+    """
+    name = result.name
+    renamed = name
+    # Las posiciones vienen del nombre sin diacríticos: solo valen si la longitud no cambia.
+    if title and span and len(strip_diacritics(name)) == len(name):
+        head = title
+        if year and not _YEAR_TOKEN_RE.search(title):
+            head = f"{title} ({year})"
+        elif following and _YEAR_TOKEN_RE.fullmatch(following):
+            head = f"{title} ({following})"
+        rest = name[span[1] :]
+        renamed = head + (rest if not rest or rest[0] in " ._-[({" else " " + rest)
+        renamed = name[: span[0]] + renamed
+    renamed = " ".join(_EXTERNAL_ID_TAG_RE.sub("", renamed).split())
+    if not renamed or renamed == name:
+        return result
+    return result.model_copy(update={"name": renamed, "source_name": result.source_name or name})

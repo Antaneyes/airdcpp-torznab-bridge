@@ -175,9 +175,7 @@ def test_relevance_filter_rejects_longer_unrelated_titles():
         SearchResult(
             release_id="ok4", name="La Ruta (2022) T1 [A3P 1080p WEBDL]", size=18 * gib, item_type="directory"
         ),
-        SearchResult(
-            release_id="bad1", name="La ruta del dinero S01 1080p DTS 5 1", size=43 * gib, item_type="bundle"
-        ),
+        SearchResult(release_id="bad1", name="La ruta del dinero S01 1080p DTS 5 1", size=43 * gib, item_type="bundle"),
         SearchResult(release_id="bad2", name="La Ruta del Sol S01 1080p", size=12 * gib, item_type="bundle"),
     ]
     filtered = SearchService._filter_and_rank(results, ["La Ruta"], None, 1, None, "tv")
@@ -375,3 +373,115 @@ async def test_tmdb_resolves_by_imdb_and_query_and_retries_after_failure():
     assert by_query[:2] == ["Atlantis: El imperio perdido", "Atlantis: The Lost Empire"]
     assert calls["search"] == 1
     await http.aclose()
+
+
+async def test_tvmaze_and_tmdb_give_canonical_title_and_year():
+    def handler(request: httpx.Request):
+        if request.url.path == "/lookup/shows":
+            return httpx.Response(200, json={"id": 7, "name": "Bad Monkey", "premiered": "2024-08-14"})
+        if request.url.path == "/shows/7/akas":
+            return httpx.Response(200, json=[{"name": "Mono Malo", "country": {"code": "ES"}}])
+        if request.url.path == "/3/find/tt1":
+            return httpx.Response(200, json={"movie_results": [{"id": 5}], "tv_results": []})
+        if request.url.path == "/3/movie/5":
+            return httpx.Response(
+                200,
+                json={
+                    "title": "Elfo",
+                    "original_title": "Elf",
+                    "original_language": "en",
+                    "release_date": "2003-10-09",
+                },
+            )
+        return httpx.Response(404)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    tv = await MetadataClient(http).details(None, tvdb_id="408436", media_type="tv")
+    assert tv.titles == ["Bad Monkey", "Mono Malo"]
+    assert (tv.canonical_title, tv.year) == ("Bad Monkey", 2024)
+    movie = await MetadataClient(http, "key").details(None, imdb_id="tt1", media_type="movie")
+    assert (movie.canonical_title, movie.year) == ("Elf", 2003)
+    await http.aclose()
+
+
+def _result(name: str) -> SearchResult:
+    return SearchResult(release_id=str(abs(hash(name)))[:40].ljust(40, "0"), name=name, size=2 * 1024**3)
+
+
+def test_identity_rejects_other_ids_and_homonyms_and_renames_for_sonarr():
+    metadata = MediaMetadata(["Genesis", "Génesis"], canonical_title="Genesis", year=2026)
+    results = [
+        _result("Genesis (2021) {tvdb-393542} S01 1080p WEB DL EAC3 5 1 x264 SPANISH"),
+        _result("Genesis (2021) S01 1080p"),
+        _result("Génesis S01 1080p WEB DL SPANISH"),
+        _result("Genesis (2025) {tvdb-480821} S01 720p"),
+        _result("Genesis {tmdb-12} S01 2160p"),
+    ]
+    kept = SearchService._apply_identity(results, metadata.titles, "tv", metadata, None, None, "480821")
+    assert [r.name for r in kept] == [
+        "Genesis (2026) S01 1080p WEB DL SPANISH",
+        "Genesis (2026) S01 720p",
+        "Genesis (2026) S01 2160p",
+    ]
+    assert [r.source_name for r in kept] == [r.name for r in results[2:]]
+
+
+def test_identity_uses_canonical_title_and_keeps_names_without_ids():
+    metadata = MediaMetadata(["Bad Monkey", "Mono Malo"], canonical_title="Bad Monkey", year=2024)
+    names = [
+        "Mono Malo (2024) {Tvdb=408436} S01 1080p WEBDL x265 SPANISH",
+        "Mono.Malo.2024.S01.1080p",
+        "[HDO] Mono Malo - Temporada 1 [1080p]",
+        "Bad Monkey (2024) S01 1080p",
+    ]
+    kept = SearchService._apply_identity(
+        [_result(n) for n in names], metadata.titles, "tv", metadata, None, None, "408436"
+    )
+    assert [r.name for r in kept] == [
+        "Bad Monkey (2024) S01 1080p WEBDL x265 SPANISH",
+        "Bad Monkey (2024).S01.1080p",
+        "[HDO] Bad Monkey (2024) - Temporada 1 [1080p]",
+        "Bad Monkey (2024) S01 1080p",
+    ]
+    assert kept[3].source_name is None
+    # Sin ID pedido (búsqueda por texto) no se toca nada.
+    untouched = [_result(n) for n in names]
+    assert SearchService._apply_identity(untouched, metadata.titles, "tv", metadata, None, None, None) == untouched
+
+
+def test_identity_for_movies_only_rejects_conflicting_ids():
+    metadata = MediaMetadata(["Elf"], canonical_title="Elf", year=2003)
+    results = [
+        _result("Elf (2003) {imdb-tt0319343} 1080p"),
+        _result("Elf (2003) [tmdbid-999] 1080p"),
+        _result("Elfo 2003"),
+    ]
+    kept = SearchService._apply_identity(results, metadata.titles, "movie", metadata, "tt0319343", "10719", None)
+    assert [r.name for r in kept] == ["Elf (2003) {imdb-tt0319343} 1080p", "Elfo 2003"]
+
+
+async def test_search_by_tvdb_id_filters_after_the_shared_cache():
+    class Metadata:
+        async def details(self, query, imdb_id, tmdb_id, tvdb_id, media_type):
+            return MediaMetadata(["Genesis"], canonical_title="Genesis", year=2026 if tvdb_id else None)
+
+    class AirDC:
+        calls = 0
+
+        async def search(self, variants, season, extensions):
+            self.calls += 1
+            return [_result("Genesis (2021) {tvdb-393542} S01 1080p"), _result("Genesis S01 1080p SPANISH")]
+
+    class Repository:
+        async def save_releases(self, results):
+            return None
+
+    air = AirDC()
+    service = SearchService(
+        cast(Any, air), cast(Any, Metadata()), cast(Any, Repository()), AsyncTTLCache(60, 1, 10), Settings(testing=True)
+    )
+    by_id = await service.search(None, "5000", None, None, "480821", 1, None)
+    by_query = await service.search("Genesis", "5000", None, None, None, 1, None)
+    assert air.calls == 1
+    assert [r.name for r in by_id] == ["Genesis (2026) S01 1080p SPANISH"]
+    assert len(by_query) == 2

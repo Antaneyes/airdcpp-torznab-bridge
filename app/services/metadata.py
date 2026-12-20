@@ -12,12 +12,20 @@ _YEAR_IN_QUERY_RE = re.compile(r"(?:\s|\()(\d{4})(?:\)|$)")
 _TRAILING_YEAR_RE = re.compile(r"\s*\(?\d{4}\)?\s*$")
 
 
+def _year(value: object) -> int | None:
+    text = str(value or "")[:4]
+    return int(text) if len(text) == 4 and text.isdigit() else None
+
+
 @dataclass
 class MediaMetadata:
     titles: list[str] = field(default_factory=list)
     localized_title: str | None = None
     original_title: str | None = None
     original_language: str | None = None
+    # Titulo canonico de la serie/pelicula (el que usan Sonarr/Radarr) y año de estreno.
+    canonical_title: str | None = None
+    year: int | None = None
 
 
 class MetadataClient:
@@ -74,27 +82,39 @@ class MetadataClient:
 
         found: list[str] = []
         tmdb = MediaMetadata()
+        tvmaze = MediaMetadata()
         had_error = False
         if self.tmdb_api_key and (imdb_id or tvdb_id):
-            (tmdb, tmdb_failed), (tvmaze_titles, tvmaze_failed) = await asyncio.gather(
+            (tmdb, tmdb_failed), (tvmaze, tvmaze_failed) = await asyncio.gather(
                 self._tmdb_details(query, imdb_id, tmdb_id, media_type),
-                self._tvmaze_titles(imdb_id, tvdb_id),
+                self._tvmaze_details(imdb_id, tvdb_id),
             )
             had_error = tmdb_failed or tvmaze_failed
             found.extend(tmdb.titles)
-            found.extend(tvmaze_titles)
+            found.extend(tvmaze.titles)
         elif self.tmdb_api_key:
             tmdb, tmdb_failed = await self._tmdb_details(query, imdb_id, tmdb_id, media_type)
             had_error = tmdb_failed
             found.extend(tmdb.titles)
         elif imdb_id or tvdb_id:
-            tvmaze_titles, tvmaze_failed = await self._tvmaze_titles(imdb_id, tvdb_id)
+            tvmaze, tvmaze_failed = await self._tvmaze_details(imdb_id, tvdb_id)
             had_error = tvmaze_failed
-            found.extend(tvmaze_titles)
+            found.extend(tvmaze.titles)
         if query:
             found.append(query)
         unique = list(dict.fromkeys(t.strip() for t in found if t and t.strip()))
-        metadata = MediaMetadata(unique, tmdb.localized_title, tmdb.original_title, tmdb.original_language)
+        # TVMaze se consulta por el ID que pidio Sonarr: su nombre es el titulo canonico de la serie.
+        canonical = tvmaze.canonical_title if media_type == "tv" else None
+        if not canonical and tmdb.original_language == "en":
+            canonical = tmdb.original_title
+        metadata = MediaMetadata(
+            unique,
+            tmdb.localized_title,
+            tmdb.original_title,
+            tmdb.original_language,
+            canonical,
+            tvmaze.year if media_type == "tv" and tvmaze.year else tmdb.year,
+        )
         ttl = self.failure_cache_ttl if had_error else self.cache_ttl
         if ttl > 0:
             self._cache[key] = (time.monotonic() + ttl, metadata)
@@ -160,19 +180,28 @@ class MetadataClient:
             titles.extend(
                 (v.get("title") or v.get("name")) for v in alternatives if v.get("iso_3166_1") in {None, "ES"}
             )
-            return MediaMetadata([t for t in titles if t], localized, original, data.get("original_language")), False
+            return (
+                MediaMetadata(
+                    [t for t in titles if t],
+                    localized,
+                    original,
+                    data.get("original_language"),
+                    year=_year(data.get("release_date") or data.get("first_air_date")),
+                ),
+                False,
+            )
         except (httpx.HTTPError, KeyError, ValueError) as exc:
             logger.warning("No se pudieron obtener metadatos de TMDB: %s", exc)
             return MediaMetadata(), True
 
-    async def _tvmaze_titles(self, imdb_id: str | None, tvdb_id: str | None) -> tuple[list[str], bool]:
+    async def _tvmaze_details(self, imdb_id: str | None, tvdb_id: str | None) -> tuple[MediaMetadata, bool]:
         try:
             params = {"imdb" if imdb_id else "thetvdb": imdb_id or tvdb_id}
             response = await self.client.get(
                 "https://api.tvmaze.com/lookup/shows", params=params, follow_redirects=True
             )
             if response.status_code == 404:
-                return [], False
+                return MediaMetadata(), False
             response.raise_for_status()
             show = response.json()
             titles = [show.get("name")]
@@ -184,7 +213,14 @@ class MetadataClient:
                     for a in aliases.json()
                     if not a.get("country") or a.get("country", {}).get("code") == "ES"
                 )
-            return [t for t in titles if t], False
+            return (
+                MediaMetadata(
+                    [t for t in titles if t],
+                    canonical_title=show.get("name") or None,
+                    year=_year(show.get("premiered")),
+                ),
+                False,
+            )
         except (httpx.HTTPError, KeyError, ValueError) as exc:
             logger.warning("No se pudieron obtener metadatos de TVMaze: %s", exc)
-            return [], True
+            return MediaMetadata(), True
