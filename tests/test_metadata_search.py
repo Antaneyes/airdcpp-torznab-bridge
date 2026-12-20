@@ -475,18 +475,24 @@ async def test_search_by_tvdb_id_filters_after_the_shared_cache():
             return [_result("Genesis (2021) {tvdb-393542} S01 1080p"), _result("Genesis S01 1080p SPANISH")]
 
     class Repository:
-        async def save_releases(self, results):
-            return None
+        saved: list[SearchResult] = []
 
+        async def save_releases(self, results):
+            self.saved.extend(results)
+
+    repository = Repository()
     air = AirDC()
     service = SearchService(
-        cast(Any, air), cast(Any, Metadata()), cast(Any, Repository()), AsyncTTLCache(60, 1, 10), Settings(testing=True)
+        cast(Any, air), cast(Any, Metadata()), cast(Any, repository), AsyncTTLCache(60, 1, 10), Settings(testing=True)
     )
     by_id = await service.search(None, "5000", None, None, "480821", 1, None)
     by_query = await service.search("Genesis", "5000", None, None, None, 1, None)
     assert air.calls == 1
     assert [r.name for r in by_id] == ["Genesis (2026) S01 1080p SPANISH"]
     assert len(by_query) == 2
+    # El nombre limpio se guarda: es el que verá el ARR como nombre de la descarga.
+    assert repository.saved[-1].name == "Genesis (2026) S01 1080p SPANISH"
+    assert repository.saved[-1].source_name == "Genesis S01 1080p SPANISH"
 
 
 def test_identity_writes_spanish_season_markers_as_sonarr_expects():
@@ -506,3 +512,37 @@ def test_identity_writes_spanish_season_markers_as_sonarr_expects():
         "The Rookie (2018) T3 1080p",
         "The Rookie (2018) S02 1080p",
     ]
+
+
+async def test_tmdb_english_title_wins_over_tvmaze_original_title():
+    def handler(request: httpx.Request):
+        if request.url.path == "/lookup/shows":
+            return httpx.Response(200, json={"id": 9, "name": "Gènesi", "premiered": "2026-01-15"})
+        if request.url.path == "/shows/9/akas":
+            return httpx.Response(200, json=[])
+        if request.url.path == "/3/find/480821":
+            assert request.url.params["external_source"] == "tvdb_id"
+            return httpx.Response(200, json={"movie_results": [], "tv_results": [{"id": 77}]})
+        if request.url.path == "/3/tv/77":
+            return httpx.Response(
+                200,
+                json={
+                    "name": "Génesis",
+                    "original_name": "Gènesi",
+                    "original_language": "ca",
+                    "first_air_date": "2026-01-15",
+                    "translations": {
+                        "translations": [
+                            {"iso_639_1": "en", "iso_3166_1": "GB", "data": {"name": "Genesis UK"}},
+                            {"iso_639_1": "en", "iso_3166_1": "US", "data": {"name": "Genesis"}},
+                        ]
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    metadata = await MetadataClient(http, "key").details(None, tvdb_id="480821", media_type="tv")
+    assert (metadata.canonical_title, metadata.year) == ("Genesis", 2026)
+    assert "Gènesi" in metadata.titles and "Génesis" in metadata.titles
+    await http.aclose()

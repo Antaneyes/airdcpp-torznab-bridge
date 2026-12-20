@@ -154,7 +154,14 @@ class SearchService:
 
         results = await self.cache.get_or_create(key, perform)
         # Tras la caché (compartida entre búsquedas por ID y por texto): lo que depende del ID pedido.
-        return self._apply_identity(results, titles, media_type, metadata, imdb_id, tmdb_id, tvdb_id, season)
+        identified = self._apply_identity(results, titles, media_type, metadata, imdb_id, tmdb_id, tvdb_id, season)
+        original_ids = {id(result) for result in results}
+        renamed = [result for result in identified if id(result) not in original_ids]
+        if renamed:
+            # El nombre guardado es el que se usa al descargar (cliente qBittorrent y carpeta de AirDC++):
+            # que sea el mismo título limpio que vio Sonarr.
+            await self.repository.save_releases(renamed)
+        return identified
 
     @staticmethod
     def _apply_identity(

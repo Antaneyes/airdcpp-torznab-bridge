@@ -86,7 +86,7 @@ class MetadataClient:
         had_error = False
         if self.tmdb_api_key and (imdb_id or tvdb_id):
             (tmdb, tmdb_failed), (tvmaze, tvmaze_failed) = await asyncio.gather(
-                self._tmdb_details(query, imdb_id, tmdb_id, media_type),
+                self._tmdb_details(query, imdb_id, tmdb_id, media_type, tvdb_id),
                 self._tvmaze_details(imdb_id, tvdb_id),
             )
             had_error = tmdb_failed or tvmaze_failed
@@ -103,8 +103,9 @@ class MetadataClient:
         if query:
             found.append(query)
         unique = list(dict.fromkeys(t.strip() for t in found if t and t.strip()))
-        # TVMaze se consulta por el ID que pidio Sonarr: su nombre es el titulo canonico de la serie.
-        canonical = tvmaze.canonical_title if media_type == "tv" else None
+        # Titulo canonico = el que conoce Sonarr/Radarr: el ingles de TMDB (en-US) y, sin el, el de TVMaze
+        # (que puede ser el original en otro idioma, p. ej. «Gènesi» para «Genesis»).
+        canonical = tmdb.canonical_title or (tvmaze.canonical_title if media_type == "tv" else None)
         if not canonical and tmdb.original_language == "en":
             canonical = tmdb.original_title
         metadata = MediaMetadata(
@@ -132,14 +133,20 @@ class MetadataClient:
         imdb_id: str | None,
         tmdb_id: str | None,
         media_type: str | None,
+        tvdb_id: str | None = None,
     ) -> tuple[MediaMetadata, bool]:
         try:
             kind = "tv" if media_type == "tv" else "movie"
             item_id = tmdb_id
-            if imdb_id:
+            external_id = imdb_id or (tvdb_id if not tmdb_id else None)
+            if external_id:
                 response = await self.client.get(
-                    f"https://api.themoviedb.org/3/find/{imdb_id}",
-                    params={"api_key": self.tmdb_api_key, "external_source": "imdb_id", "language": "es-ES"},
+                    f"https://api.themoviedb.org/3/find/{external_id}",
+                    params={
+                        "api_key": self.tmdb_api_key,
+                        "external_source": "imdb_id" if imdb_id else "tvdb_id",
+                        "language": "es-ES",
+                    },
                 )
                 response.raise_for_status()
                 payload = response.json()
@@ -167,7 +174,11 @@ class MetadataClient:
                 return MediaMetadata(), False
             response = await self.client.get(
                 f"https://api.themoviedb.org/3/{kind}/{item_id}",
-                params={"api_key": self.tmdb_api_key, "language": "es-ES", "append_to_response": "alternative_titles"},
+                params={
+                    "api_key": self.tmdb_api_key,
+                    "language": "es-ES",
+                    "append_to_response": "alternative_titles,translations",
+                },
             )
             response.raise_for_status()
             data = response.json()
@@ -180,12 +191,21 @@ class MetadataClient:
             titles.extend(
                 (v.get("title") or v.get("name")) for v in alternatives if v.get("iso_3166_1") in {None, "ES"}
             )
+            english = original if data.get("original_language") == "en" else None
+            for translation in data.get("translations", {}).get("translations", []) or []:
+                if translation.get("iso_639_1") == "en" and translation.get("iso_3166_1") in {"US", "GB"}:
+                    name = (translation.get("data") or {}).get("title") or (translation.get("data") or {}).get("name")
+                    if name:
+                        english = name
+                        if translation.get("iso_3166_1") == "US":
+                            break
             return (
                 MediaMetadata(
                     [t for t in titles if t],
                     localized,
                     original,
                     data.get("original_language"),
+                    canonical_title=english,
                     year=_year(data.get("release_date") or data.get("first_air_date")),
                 ),
                 False,
