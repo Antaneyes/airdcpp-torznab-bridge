@@ -233,7 +233,7 @@ def display_name(folder_name: str, artist: str | None, codec: str | None) -> str
                 parts.pop(0)
             else:
                 break
-        rest = " - ".join(parts)
+        rest = _LEADING_INDEX_RE.sub("", " - ".join(parts)) or " - ".join(parts)
         if year and year not in normalize_text(rest).split():
             bracket = rest.find(" [")
             rest = f"{rest[:bracket]} ({year}){rest[bracket:]}" if bracket > 0 else f"{rest} ({year})"

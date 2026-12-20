@@ -88,6 +88,10 @@ def test_display_name_adds_artist_year_and_codec_safely():
     assert display_name("01. Linkin Park - Hybrid Theory (2000)", "Linkin Park", "FLAC") == (
         "Linkin Park - Hybrid Theory (2000) [FLAC]"
     )
+    assert display_name("1. Master Of Puppets (Remastered)", "Metallica", None) == (
+        "Metallica - Master Of Puppets (Remastered)"
+    )
+    assert display_name("1984", "Van Halen", "FLAC") == "Van Halen - 1984 [FLAC]"
     assert display_name("Metallica - 1986 - Master Of Puppets [Japan Edition]", "Metallica", "FLAC") == (
         "Metallica - Master Of Puppets (1986) [Japan Edition] [FLAC]"
     )
