@@ -157,6 +157,98 @@ class AirDCClient:
                 except httpx.HTTPError:
                     logger.warning("No se pudo eliminar la búsqueda AirDC++ %s", instance_id)
 
+    async def search_directories(self, pattern: str) -> list[dict]:
+        """Busca solo carpetas y devuelve los resultados crudos de AirDC++.
+
+        Se usa para música: un álbum es una carpeta y su ruta (con el artista en
+        una carpeta superior) se necesita para validar y nombrar el resultado.
+        """
+        async with self.search_semaphore:
+            instance_id: str | int | None = None
+            try:
+                response = await self.http.post(
+                    f"{self.settings.airdcpp_url}/api/v1/search", json={}, headers=self.headers
+                )
+                response.raise_for_status()
+                created_id: str | int = response.json()["id"]
+                instance_id = created_id
+                return await self._collect_search_results(created_id, {"pattern": pattern, "file_type": "directory"})
+            except (httpx.HTTPError, KeyError, ValueError) as exc:
+                raise AirDCError(f"Falló la búsqueda '{pattern}': {exc}") from exc
+            finally:
+                if instance_id is not None:
+                    try:
+                        await self.http.delete(
+                            f"{self.settings.airdcpp_url}/api/v1/search/{instance_id}", headers=self.headers
+                        )
+                    except httpx.HTTPError:
+                        logger.warning("No se pudo eliminar la búsqueda AirDC++ %s", instance_id)
+
+    async def open_filelist_ids(self) -> set[str] | None:
+        try:
+            response = await self.http.get(f"{self.settings.airdcpp_url}/api/v1/filelists", headers=self.headers)
+            response.raise_for_status()
+            return {str(value.get("id")) for value in response.json() if value.get("id") is not None}
+        except (httpx.HTTPError, ValueError):
+            return None
+
+    async def folder_items(self, folder: dict, open_cids: set[str] | None = None) -> list[dict] | None:
+        """Lista el contenido de una carpeta remota con una lista parcial.
+
+        Reutiliza la lista si ya está abierta (y la deja en su ruta original) o
+        abre una parcial solo de esa carpeta y la cierra al terminar. Devuelve
+        None si no se puede inspeccionar.
+        """
+        users = folder.get("users")
+        user = users.get("user", {}) if isinstance(users, dict) else {}
+        cid = str(user.get("cid") or "")
+        hub_url = str(user.get("hub_url") or "")
+        root_path = str(folder.get("path") or "")
+        if not cid or not hub_url or not root_path:
+            return None
+        async with self._filelist_lock(cid):
+            opened = False
+            original_path = ""
+            try:
+                if open_cids is None:
+                    open_cids = await self.open_filelist_ids() or set()
+                is_open = cid in open_cids
+                if is_open:
+                    if not await self._wait_filelist(cid):
+                        return None
+                    original_path = await self._filelist_path(cid)
+                    if original_path != root_path:
+                        await self._change_filelist_directory(cid, root_path)
+                else:
+                    response = await self.http.post(
+                        f"{self.settings.airdcpp_url}/api/v1/filelists",
+                        json={"user": {"cid": cid, "hub_url": hub_url}, "directory": root_path},
+                        headers=self.headers,
+                    )
+                    if response.status_code == 409:
+                        return None
+                    response.raise_for_status()
+                    opened = True
+                    if not await self._wait_filelist(cid, root_path):
+                        return None
+                return await self._filelist_items(cid, root_path)
+            except (AirDCError, httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+                logger.info("No se pudo inspeccionar la carpeta %r: %s", folder.get("name"), exc)
+                return None
+            finally:
+                if opened:
+                    try:
+                        await self.http.delete(
+                            f"{self.settings.airdcpp_url}/api/v1/filelists/{cid}", headers=self.headers
+                        )
+                    except httpx.HTTPError:
+                        logger.warning("No se pudo cerrar la lista parcial %s", cid)
+                elif original_path and original_path != root_path:
+                    try:
+                        await self._change_filelist_directory(cid, original_path)
+                    except (AirDCError, httpx.HTTPError):
+                        logger.warning("No se pudo restaurar la lista cid=%s en %r", cid, original_path)
+
     async def _collect_search_results(self, instance_id: str | int, query_data: dict[str, object]) -> list[dict]:
         response = await self.http.post(
             f"{self.settings.airdcpp_url}/api/v1/search/{instance_id}/hub_search",

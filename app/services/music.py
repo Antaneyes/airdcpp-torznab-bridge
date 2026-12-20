@@ -1,0 +1,244 @@
+"""Búsqueda de álbumes para Lidarr (Torznab ``t=music``).
+
+Flujo:
+
+1. Variantes de consulta ("artista álbum", "álbum" si no es demasiado genérico, y
+   versiones sin tildes) buscando solo carpetas en AirDC++.
+2. Filtro: el álbum debe estar en el nombre de la carpeta con límites de palabra;
+   el artista, en el nombre o en una carpeta superior de la ruta. Se descartan
+   vídeos, discografías (si se pidió un álbum) y tamaños imposibles.
+3. Si el nombre no declara el códec, se inspecciona la lista parcial de la carpeta
+   (hasta ``MUSIC_INSPECT_MAX`` candidatas) para contar pistas y obtener el códec.
+4. Cada resultado lleva un nombre sintético "Artista - Álbum (Año) [Códec]" y se
+   descarga como carpeta exacta por la lista de ficheros del usuario de origen.
+"""
+
+import asyncio
+import hashlib
+import logging
+
+from app.config import Settings
+from app.models import SearchResult
+from app.services.airdcpp import AirDCClient
+from app.services.cache import AsyncTTLCache
+from app.services.database import Repository
+from app.utils.music import (
+    album_match_position,
+    artist_matches,
+    codec_from_files,
+    codec_in_name,
+    display_name,
+    looks_like_discography,
+    looks_like_video,
+    loose_words,
+    path_segments,
+    query_matches,
+)
+from app.utils.text import normalize_text, strip_diacritics
+
+MIN_ALBUM_SIZE = 5 * 1024 * 1024
+MAX_ALBUM_SIZE = 20 * 1024 * 1024 * 1024
+logger = logging.getLogger(__name__)
+
+
+class MusicSearchService:
+    def __init__(
+        self,
+        airdcpp: AirDCClient,
+        repository: Repository,
+        cache: AsyncTTLCache[list[SearchResult]],
+        settings: Settings,
+    ):
+        self.airdcpp = airdcpp
+        self.repository = repository
+        self.cache = cache
+        self.settings = settings
+
+    @staticmethod
+    def variants(query: str | None, artist: str | None, album: str | None) -> list[str]:
+        candidates: list[str] = []
+        if artist and album:
+            candidates.append(f"{artist} {album}")
+            # Solo el álbum encuentra carpetas "Álbum (Año)" bajo "Artista/" en
+            # clientes que comparan los términos con el nombre y no con la ruta.
+            # Un título corto ("Ten", "21") devolvería demasiado ruido.
+            album_words = loose_words(album)
+            if len(album_words) >= 2 or len("".join(album_words)) >= 6:
+                candidates.append(album)
+        elif album:
+            candidates.append(album)
+        elif artist:
+            candidates.append(artist)
+        if query and not candidates:
+            candidates.append(query)
+        variants: list[str] = []
+        seen: set[str] = set()
+        for candidate in candidates:
+            for variant in (candidate, strip_diacritics(candidate)):
+                key = " ".join(variant.casefold().split())
+                if key and key not in seen:
+                    seen.add(key)
+                    variants.append(variant)
+        return variants
+
+    async def search(self, query: str | None, artist: str | None, album: str | None) -> list[SearchResult]:
+        artist = (artist or "").strip() or None
+        album = (album or "").strip() or None
+        query = (query or "").strip() or None
+        selected = self.variants(query, artist, album)[: self.settings.search_max_variants]
+        if not selected:
+            return []
+        key = "music|" + "|".join(normalize_text(value or "") for value in (artist, album, query))
+
+        async def perform() -> list[SearchResult]:
+            accepted: dict[tuple[str, str], tuple[int, dict]] = {}
+            for position, variant in enumerate(selected, start=1):
+                raw = await self.airdcpp.search_directories(variant)
+                scored = self.filter_and_score(raw, query, artist, album)
+                for score, item in scored:
+                    location = self._location(item)
+                    if location not in accepted or score > accepted[location][0]:
+                        accepted[location] = (score, item)
+                enough = len(accepted) >= self.settings.search_min_accepted_results
+                logger.info(
+                    "Musica variante %d/%d query=%r raw=%d validos=%d acumulados=%d decision=%s",
+                    position,
+                    len(selected),
+                    variant,
+                    len(raw),
+                    len(scored),
+                    len(accepted),
+                    "detener" if enough else "continuar",
+                )
+                if enough:
+                    break
+            ranked = sorted(accepted.values(), key=lambda entry: (-entry[0], -int(float(entry[1].get("size", 0)))))
+            results = await self._build_results([item for _, item in ranked], query, artist)
+            await self.repository.save_releases(results)
+            return results
+
+        return await self.cache.get_or_create(key, perform)
+
+    @staticmethod
+    def _location(item: dict) -> tuple[str, str]:
+        users = item.get("users")
+        user = users.get("user", {}) if isinstance(users, dict) else {}
+        return str(user.get("cid") or item.get("id") or ""), str(item.get("path") or item.get("name") or "").casefold()
+
+    @staticmethod
+    def filter_and_score(
+        raw: list[dict], query: str | None, artist: str | None, album: str | None
+    ) -> list[tuple[int, dict]]:
+        accepted: list[tuple[int, dict]] = []
+        rejected = {"type": 0, "size": 0, "video": 0, "album": 0, "artist": 0, "query": 0, "discography": 0}
+        for item in raw:
+            raw_type = item.get("type", {})
+            item_type = str(raw_type.get("id", "") if isinstance(raw_type, dict) else raw_type)
+            if item_type not in {"directory", "bundle"}:
+                rejected["type"] += 1
+                continue
+            name = str(item.get("name") or "")
+            path = str(item.get("path") or "")
+            size = int(float(item.get("size", 0) or 0))
+            if not name or not MIN_ALBUM_SIZE <= size <= MAX_ALBUM_SIZE:
+                rejected["size"] += 1
+                continue
+            if looks_like_video(name):
+                rejected["video"] += 1
+                continue
+            score = 100
+            if album:
+                if looks_like_discography(name):
+                    rejected["discography"] += 1
+                    continue
+                position = album_match_position(album, name, artist)
+                if position is None:
+                    rejected["album"] += 1
+                    continue
+                score -= position * 3
+            if artist:
+                in_name, in_path = artist_matches(artist, name, path)
+                if not (in_name or in_path):
+                    rejected["artist"] += 1
+                    continue
+                score += 20 if in_name else 10
+            if not artist and not album and query and not query_matches(query, name, path):
+                rejected["query"] += 1
+                continue
+            hits = int(item.get("hits", 0) or 0)
+            score += min(hits, 10)
+            accepted.append((score, item))
+        logger.info("Filtro de musica: raw=%d aceptados=%d descartados=%s", len(raw), len(accepted), rejected)
+        return accepted
+
+    async def _build_results(self, items: list[dict], query: str | None, artist: str | None) -> list[SearchResult]:
+        to_inspect = [item for item in items if not codec_in_name(str(item.get("name") or ""))]
+        to_inspect = to_inspect[: self.settings.music_inspect_max]
+        inspected: dict[int, tuple[str | None, int, int] | None] = {}
+        if to_inspect:
+            open_cids = await self.airdcpp.open_filelist_ids()
+            semaphore = asyncio.Semaphore(self.settings.season_inspect_concurrency)
+
+            async def inspect(item: dict) -> tuple[str | None, int, int] | None:
+                async with semaphore:
+                    listing = await self.airdcpp.folder_items(item, open_cids)
+                if listing is None:
+                    return None
+                return codec_from_files(
+                    [
+                        str(value.get("name") or "")
+                        for value in listing
+                        if str((value.get("type") or {}).get("id", "")) == "file"
+                    ]
+                )
+
+            infos = await asyncio.gather(*(inspect(item) for item in to_inspect))
+            for item, info in zip(to_inspect, infos, strict=True):
+                inspected[id(item)] = info
+
+        results: list[SearchResult] = []
+        for item in items:
+            info = inspected.get(id(item))
+            codec = None
+            if info is not None:
+                codec, tracks, videos = info
+                if videos > tracks:
+                    logger.info("Musica: descartada %r (contiene video)", item.get("name"))
+                    continue
+            name = str(item.get("name") or "")
+            path = str(item.get("path") or "")
+            shown_artist = artist
+            if not shown_artist:
+                # Sin artista pedido (búsqueda libre), la carpeta superior suele serlo
+                # cuando el nombre del álbum no lo incluye ("Artista/Álbum").
+                parents = path_segments(path)[:-1]
+                if parents and " - " not in name:
+                    shown_artist = parents[-1]
+            users = item.get("users")
+            user = users.get("user", {}) if isinstance(users, dict) else {}
+            cid = str(user.get("cid") or "") or None
+            hub_url = str(user.get("hub_url") or "") or None
+            size = int(float(item.get("size", 0) or 0))
+            identity = f"music:{cid or ''}:{normalize_text(path or name)}:{size}"
+            hits = int(item.get("hits", 0) or 0)
+            results.append(
+                SearchResult(
+                    release_id=hashlib.sha1(identity.encode()).hexdigest(),
+                    name=display_name(name, shown_artist, codec),
+                    size=size,
+                    tth=item.get("tth") or None,
+                    item_type="directory",
+                    source_id=item.get("id"),
+                    query=query or "",
+                    published_at=max(0, int(float(item.get("time", 0) or 0))),
+                    availability=max(1, hits),
+                    source_name=name,
+                    source_path=path or None,
+                    source_cid=cid,
+                    source_hub_url=hub_url,
+                    # La carpeta exacta del usuario de origen: no se vuelve a buscar
+                    # por nombre al descargar (un álbum tiene muchas coincidencias).
+                    download_via_filelist=bool(cid and hub_url and path),
+                )
+            )
+        return results

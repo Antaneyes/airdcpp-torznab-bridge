@@ -41,6 +41,8 @@ class Settings(BaseSettings):
     season_inspect_max: int = Field(default=10, ge=0, le=200)
     season_inspect_timeout: float = Field(default=5.0, ge=1.0, le=120.0)
     season_inspect_concurrency: int = Field(default=3, ge=1, le=16)
+    music_enabled: bool = False
+    music_inspect_max: int = Field(default=5, ge=0, le=50)
     log_level: str = "INFO"
     testing: bool = False
 

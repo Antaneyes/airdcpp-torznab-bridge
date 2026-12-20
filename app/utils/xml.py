@@ -11,7 +11,7 @@ COMPAT_TRACKER = "udp://tracker.opentrackr.org:1337/announce"
 ET.register_namespace("torznab", TORZNAB_NS)
 
 
-def caps_xml() -> str:
+def caps_xml(music_enabled: bool = False) -> str:
     root = ET.Element("caps")
     ET.SubElement(root, "server", version="2.0", title="AirDC++ Bridge")
     ET.SubElement(root, "limits", max="1000", default="100")
@@ -20,6 +20,11 @@ def caps_xml() -> str:
     ET.SubElement(searching, "search", available="yes", supportedParams="q")
     ET.SubElement(searching, "tv-search", available="yes", supportedParams="q,season,ep,imdbid,tvdbid")
     ET.SubElement(searching, "movie-search", available="yes", supportedParams="q,imdbid,tmdbid")
+    music = "yes" if music_enabled else "no"
+    music_params = "q,artist,album" if music_enabled else "q"
+    # Lidarr lee "music-search"; algunos clientes Newznab antiguos, "audio-search".
+    ET.SubElement(searching, "music-search", available=music, supportedParams=music_params)
+    ET.SubElement(searching, "audio-search", available=music, supportedParams=music_params)
     categories = ET.SubElement(root, "categories")
     movies = ET.SubElement(categories, "category", id="2000", name="Movies")
     ET.SubElement(movies, "subcat", id="2040", name="Movies/HD")
@@ -27,7 +32,23 @@ def caps_xml() -> str:
     tv = ET.SubElement(categories, "category", id="5000", name="TV")
     ET.SubElement(tv, "subcat", id="5040", name="TV/HD")
     ET.SubElement(tv, "subcat", id="5045", name="TV/UHD")
+    if music_enabled:
+        audio = ET.SubElement(categories, "category", id="3000", name="Audio")
+        ET.SubElement(audio, "subcat", id="3010", name="Audio/MP3")
+        ET.SubElement(audio, "subcat", id="3040", name="Audio/Lossless")
     return _serialize(root)
+
+
+def result_category(category: str | None, season: int | None = None) -> str:
+    """Categoría Torznab principal de los resultados según la petición."""
+    if season is not None:
+        return "5000"
+    first = (category or "").split(",", maxsplit=1)[0].strip()
+    if first.startswith("3"):
+        return "3000"
+    if first.startswith("5"):
+        return "5000"
+    return "2000"
 
 
 def feed_xml(
@@ -69,7 +90,7 @@ def feed_xml(
         ET.SubElement(item, "size").text = str(result.size)
         ET.SubElement(item, "enclosure", url=download, length=str(result.size), type="application/x-bittorrent")
         attrs = {
-            "category": "5000" if season is not None or category.startswith("5") else "2000",
+            "category": result_category(category, season),
             "size": str(result.size),
             "infohash": result.release_id,
             "magneturl": magnet,

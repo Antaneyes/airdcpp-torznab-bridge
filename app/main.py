@@ -15,6 +15,7 @@ from app.services.airdcpp import AirDCClient
 from app.services.cache import AsyncTTLCache
 from app.services.database import Repository
 from app.services.metadata import MetadataClient
+from app.services.music import MusicSearchService
 from app.services.search import SearchService
 
 
@@ -41,7 +42,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         application.state.airdcpp = airdcpp
         application.state.search_cache = cache
         application.state.search_service = SearchService(airdcpp, metadata, repository, cache, configured)
-        logger.info("AirDC++ Bridge v2 iniciado; database=%s", configured.db_path)
+        application.state.music_service = MusicSearchService(airdcpp, repository, cache, configured)
+        logger.info(
+            "AirDC++ Bridge v2 iniciado; database=%s music=%s", configured.db_path, configured.music_enabled
+        )
         yield
         await http.aclose()
 
