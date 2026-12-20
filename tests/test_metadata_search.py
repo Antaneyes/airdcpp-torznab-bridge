@@ -546,3 +546,40 @@ async def test_tmdb_english_title_wins_over_tvmaze_original_title():
     assert (metadata.canonical_title, metadata.year) == ("Genesis", 2026)
     assert "Gènesi" in metadata.titles and "Génesis" in metadata.titles
     await http.aclose()
+
+
+async def test_sonarr_metadata_title_wins_for_series_and_keeps_its_year():
+    def handler(request: httpx.Request):
+        if request.url.path == "/v1/tvdb/shows/en/480821":
+            return httpx.Response(
+                200,
+                json={
+                    "title": "Genesis (2026)",
+                    "firstAired": "2026-09-21",
+                    "alternativeTitles": [{"title": "Gènesi"}],
+                },
+            )
+        if request.url.path == "/lookup/shows":
+            return httpx.Response(200, json={"id": 9, "name": "Gènesi", "premiered": "2026-01-15"})
+        if request.url.path == "/shows/9/akas":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    metadata = await MetadataClient(http).details(None, tvdb_id="480821", media_type="tv")
+    assert (metadata.canonical_title, metadata.year) == ("Genesis (2026)", 2026)
+    assert metadata.titles[:2] == ["Gènesi", "Genesis (2026)"]
+    kept = SearchService._apply_identity(
+        [_result("Génesis S01 1080p NF WEB-DL ESP-CAT")], metadata.titles, "tv", metadata, None, None, "480821", 1
+    )
+    assert [r.name for r in kept] == ["Genesis (2026) S01 1080p NF WEB-DL ESP-CAT"]
+
+    def failing(request: httpx.Request):
+        if request.url.path.startswith("/v1/"):
+            return httpx.Response(503)
+        return httpx.Response(404)
+
+    broken = httpx.AsyncClient(transport=httpx.MockTransport(failing))
+    assert (await MetadataClient(broken).details(None, tvdb_id="1", media_type="tv")).canonical_title is None
+    await http.aclose()
+    await broken.aclose()
