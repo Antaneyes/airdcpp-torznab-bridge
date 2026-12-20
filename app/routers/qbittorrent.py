@@ -99,7 +99,14 @@ async def _refresh(request: Request, category: str | None = None) -> list[Downlo
             size = int(float(bundle.get("size", record.size)))
             downloaded = int(float(bundle.get("downloaded_bytes", 0)))
             progress = downloaded / size if size else 0
-            completed = bool(bundle.get("status", {}).get("completed")) or progress >= 0.999
+            # AirDC++ marca "completed" cuando todos los ficheros están en su destino y
+            # han pasado la validación. Con el progreso solo (antes >= 0.999) un bundle
+            # grande se daba por terminado con decenas de MB pendientes.
+            status = bundle.get("status")
+            if isinstance(status, dict) and "completed" in status:
+                completed = bool(status.get("completed"))
+            else:
+                completed = progress >= 1.0
             record.size = size
             record.downloaded = downloaded
             record.progress = min(1.0, progress)
@@ -137,10 +144,13 @@ async def _refresh(request: Request, category: str | None = None) -> list[Downlo
     return refreshed
 
 
-def _qbit_item(record: DownloadRecord, save_path: str, ratio: float) -> dict:
+def _qbit_item(record: DownloadRecord, save_path: str, ratio: float, seeding: bool = False) -> dict:
     completed = record.state == DownloadState.COMPLETED
     if completed:
-        state = "uploading"
+        # Radarr/Sonarr/Lidarr solo mueven los ficheros (en vez de copiarlos) y retiran
+        # la descarga si está detenida ("pausedUP") y ha alcanzado su límite de ratio.
+        # "uploading" (sembrando) les obliga a copiar y a dejarla en la cola para siempre.
+        state = "uploading" if seeding else "pausedUP"
     elif record.state == DownloadState.FAILED:
         state = "error"
     elif record.progress > 0:
@@ -170,6 +180,11 @@ def _qbit_item(record: DownloadRecord, save_path: str, ratio: float) -> dict:
         "downloaded": record.downloaded,
         "uploaded": uploaded,
         "ratio": ratio if completed else 0.0,
+        # -2 = límite global, -1 = sin límite. Al terminar, el límite por descarga es el
+        # propio ratio virtual: Arr lo da por alcanzado sin depender de las preferencias.
+        "ratio_limit": (-1 if seeding else ratio) if completed else -2,
+        "seeding_time_limit": -1 if completed else -2,
+        "inactive_seeding_time_limit": -1 if completed else -2,
         "seeding_time": 0,
     }
 
@@ -186,7 +201,10 @@ async def torrent_info(request: Request, category: str | None = None, hashes: st
         wanted = {item.strip().lower() for item in hashes.split("|") if item.strip()}
         records = [record for record in records if record.download_id in wanted]
     settings = request.app.state.settings
-    return [_qbit_item(record, settings.save_path, settings.completed_ratio) for record in records]
+    return [
+        _qbit_item(record, settings.save_path, settings.completed_ratio, settings.completed_seeding)
+        for record in records
+    ]
 
 
 @router.get("/sync/maindata")

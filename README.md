@@ -83,6 +83,7 @@ If containers share a Docker network, use the service name and internal port ins
 | `PUBLIC_URL` | conditional | request URL | Bridge URL used for download links |
 | `AIRDCPP_WEB_URL` | no | empty | Enables links to AirDC++ folders |
 | `COMPLETED_RATIO` | no | `1.5` | Virtual ratio reported after completion |
+| `COMPLETED_SEEDING` | no | `false` | `false`: completed downloads are reported as `pausedUP` with their ratio limit reached, so Arr can **move** the files and remove the download. `true`: legacy `uploading` state, so Arr copies or hardlinks and leaves the download in AirDC++ (keeps it shared) |
 | `ALLOW_FILE_DELETE` | no | `false` | Allows removal requests to delete downloaded data |
 | `AIRDCPP_MAX_ACTIVE_SEARCHES` | no | `1` | Maximum simultaneous hub searches |
 | `SEARCH_TIMEOUT` | no | `10` | Maximum seconds per search variant |
