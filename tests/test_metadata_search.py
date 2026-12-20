@@ -573,6 +573,26 @@ async def test_sonarr_metadata_title_wins_for_series_and_keeps_its_year():
         [_result("Génesis S01 1080p NF WEB-DL ESP-CAT")], metadata.titles, "tv", metadata, None, None, "480821", 1
     )
     assert [r.name for r in kept] == ["Genesis (2026) S01 1080p NF WEB-DL ESP-CAT"]
+    kept = SearchService._apply_identity(
+        [
+            _result("Gènesi (2026) S01 1080p"),
+            _result("Gènesi (2026) (2026) S01 WEBDL"),
+            _result("Génesis (Gantz Part 1) (2010) (Sub. japonés).mkv"),
+            _result("Genesis S01 2023 1080p"),
+        ],
+        metadata.titles,
+        "tv",
+        metadata,
+        None,
+        None,
+        "480821",
+        1,
+    )
+    assert [r.name for r in kept] == [
+        "Genesis (2026) S01 1080p",
+        "Genesis (2026) S01 WEBDL",
+        "Genesis (2026) S01 2023 1080p",
+    ]
 
     def failing(request: httpx.Request):
         if request.url.path.startswith("/v1/"):

@@ -45,6 +45,7 @@ _TITLE_BOUNDARY_RE = re.compile(
 _EXTERNAL_ID_TAG_RE = re.compile(
     r"\s*[\{\[\(]\s*(tvdb|tmdb|imdb)(?:id)?\s*[-=:\s]\s*(tt\d+|\d+)\s*[\}\]\)]", re.IGNORECASE
 )
+_LEADING_YEAR_RE = re.compile(r"^[\s._-]*[\(\[]?(?:19|20)\d{2}[\)\]]?(?=[\s._\-\[\(]|$)")
 _SEASON_MARKER_RE = re.compile(r"\bS\d{1,2}(?:E\d{1,3})?\b|\b\d{1,2}x\d{2,3}\b", re.IGNORECASE)
 _SPANISH_SEASON_RE = re.compile(r"\b(?:T|Temp\.?|Temporada)\s*(\d{1,2})\b", re.IGNORECASE)
 _IGNORED_IDENTITY_WORDS = frozenset({"mkv", "mp4", "avi", "m4v", "mov", "wmv", "mpg", "mpeg"})
@@ -198,12 +199,8 @@ class SearchService:
                 kept.append(result)
                 continue
             span, following = _title_span(result.name, phrases)
-            if (
-                metadata.year
-                and following
-                and _YEAR_TOKEN_RE.fullmatch(following)
-                and abs(int(following) - metadata.year) > 1
-            ):
+            name_year = _leading_year(result.name)
+            if metadata.year and name_year and abs(name_year - metadata.year) > 1:
                 rejected["year"] += 1
                 continue
             display = _with_display_title(result, metadata.canonical_title, metadata.year, span, following, season)
@@ -504,7 +501,9 @@ def _with_display_title(
     # Las posiciones vienen del nombre sin diacríticos: solo valen si la longitud no cambia.
     if title and span and len(strip_diacritics(name)) == len(name):
         head = title
-        if year and not _YEAR_TOKEN_RE.search(title):
+        if _YEAR_TOKEN_RE.search(title):
+            pass  # «Genesis (2026)»: el título de Sonarr ya lleva el año
+        elif year:
             head = f"{title} ({year})"
         elif following and _YEAR_TOKEN_RE.fullmatch(following):
             head = f"{title} ({following})"
@@ -512,6 +511,9 @@ def _with_display_title(
         # Lo que va delante del título (etiqueta de grupo, carpeta repetida...) impide que Sonarr lo analice:
         # se quita, y con él los cierres de los paréntesis/corchetes que abría.
         rest = _drop_unopened_closers(rest, name[: span[0]])
+        if _YEAR_TOKEN_RE.search(head):
+            # El título ya lleva el año: no repetirlo si el nombre también lo traía justo detrás.
+            rest = _LEADING_YEAR_RE.sub("", rest, count=1)
         renamed = head + (rest if not rest or rest[0] in " ._-[({" else " " + rest)
     renamed = " ".join(_EXTERNAL_ID_TAG_RE.sub("", renamed).split())
     if season is not None and not _SEASON_MARKER_RE.search(renamed):
@@ -543,3 +545,14 @@ def _drop_unopened_closers(rest: str, prefix: str) -> str:
                 continue
         kept.append(char)
     return "".join(kept)
+
+
+def _leading_year(name: str) -> int | None:
+    """Primer año del nombre antes de la marca de temporada (el de estreno, por convención)."""
+    head = name
+    for pattern in (_SEASON_MARKER_RE, _SPANISH_SEASON_RE):
+        match = pattern.search(head)
+        if match:
+            head = head[: match.start()]
+    found = _YEAR_TOKEN_RE.search(strip_diacritics(head))
+    return int(found.group(0)) if found else None
