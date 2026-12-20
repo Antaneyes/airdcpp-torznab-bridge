@@ -92,6 +92,14 @@ def test_display_name_adds_artist_year_and_codec_safely():
         "Metallica - Master Of Puppets (Remastered)"
     )
     assert display_name("1984", "Van Halen", "FLAC") == "Van Halen - 1984 [FLAC]"
+    assert display_name("1986 Metallica - Master of Puppets (Remastered)", "Metallica", None) == (
+        "Metallica - Master of Puppets (Remastered) (1986)"
+    )
+    assert display_name("(1986) Master Of Puppets (Remastered Deluxe Edition)", "Metallica", None) == (
+        "Metallica - Master Of Puppets (Remastered Deluxe Edition) (1986)"
+    )
+    assert display_name("1986.Master of Puppets", "Metallica", None) == "Metallica - Master of Puppets (1986)"
+    assert display_name("1989 (Taylor's Version)", "Taylor Swift", None) == "Taylor Swift - 1989 (Taylor's Version)"
     assert display_name("Metallica - 1986 - Master Of Puppets [Japan Edition]", "Metallica", "FLAC") == (
         "Metallica - Master Of Puppets (1986) [Japan Edition] [FLAC]"
     )

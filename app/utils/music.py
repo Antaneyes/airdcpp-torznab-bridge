@@ -21,6 +21,11 @@ _LOOSE_STOPWORDS = frozenset({"the", "and"})
 _YEAR_RE = re.compile(r"^(?:19|20)\d{2}$")
 _NUMBER_PART_RE = re.compile(r"^[\[(]?(\d{1,4})[\])]?\.?$")
 _LEADING_INDEX_RE = re.compile(r"^\d{1,3}[.)]\s+")
+# Año pegado delante dentro de un bloque " - " ("1986 Metallica", "(1986) Álbum").
+_HEAD_YEAR_RE = re.compile(r"^[\[(]?((?:19|20)\d{2})[\])]?[ ._]+(\S.*)$")
+# En el título final solo se quita un año inequívoco: entre paréntesis/corchetes o
+# pegado con punto ("1986.Álbum"). "1989 (Taylor's Version)" se queda como está.
+_REST_YEAR_RE = re.compile(r"^(?:[\[(]((?:19|20)\d{2})[\])][ ._]*|((?:19|20)\d{2})\.)(\S.*)$")
 _INVALID_NAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 
 # Palabras que pueden seguir al título del álbum sin que sea otro álbum distinto.
@@ -224,6 +229,10 @@ def display_name(folder_name: str, artist: str | None, codec: str | None) -> str
         year = None
         while len(parts) > 1:
             head = _LEADING_INDEX_RE.sub("", parts[0].strip())
+            head_year = _HEAD_YEAR_RE.match(head)
+            if head_year:
+                year = year or head_year.group(1)
+                head = parts[0] = head_year.group(2)
             number = _NUMBER_PART_RE.match(head)
             if number:
                 if _YEAR_RE.match(number.group(1)) and year is None:
@@ -234,6 +243,10 @@ def display_name(folder_name: str, artist: str | None, codec: str | None) -> str
             else:
                 break
         rest = _LEADING_INDEX_RE.sub("", " - ".join(parts)) or " - ".join(parts)
+        rest_year = _REST_YEAR_RE.match(rest)
+        if rest_year:
+            year = year or rest_year.group(1) or rest_year.group(2)
+            rest = rest_year.group(3)
         if year and year not in normalize_text(rest).split():
             bracket = rest.find(" [")
             rest = f"{rest[:bracket]} ({year}){rest[bracket:]}" if bracket > 0 else f"{rest} ({year})"
