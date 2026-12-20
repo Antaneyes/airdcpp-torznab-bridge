@@ -2,6 +2,16 @@
 
 All notable changes are documented here. This project follows semantic versioning.
 
+## [Unreleased]
+
+### Added
+
+- Optional music support for Lidarr (`MUSIC_ENABLED=false` by default): `t=music` / `t=audio` with `artist`, `album` and `q`, `music-search` in caps and Audio categories `3000`/`3010`/`3040`. Album folders are matched by album name (whole words, artist prefix and self-titled albums handled) and artist (folder name or parent folders), inspected through partial file lists to detect the codec (`MUSIC_INSPECT_MAX`, default `5`), renamed as `Artist - Album (Year) [Codec]` and downloaded as the exact source folder.
+
+### Fixed
+
+- The Torznab `category` attribute now follows the requested category family (`2000`, `5000` or `3000`) instead of always reporting `2000` for non-TV requests. With music disabled, Audio category searches no longer return video results labelled as movies.
+
 ## [2.0.1] - 2026-12-19
 
 ### Added

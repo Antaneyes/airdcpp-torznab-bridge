@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/Antaneyes/airdcpp-torznab-bridge)](https://github.com/Antaneyes/airdcpp-torznab-bridge/releases)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 
-An adapter that lets Radarr and Sonarr search AirDC++ hubs through Torznab and use AirDC++ as a qBittorrent-compatible download client.
+An adapter that lets Radarr, Sonarr and (optionally) Lidarr search AirDC++ hubs through Torznab and use AirDC++ as a qBittorrent-compatible download client.
 
 > Keep this bridge on a trusted network and do not expose it directly to the Internet.
 
@@ -13,6 +13,7 @@ An adapter that lets Radarr and Sonarr search AirDC++ hubs through Torznab and u
 ## What it does
 
 - Movie, episode and season searches through Torznab.
+- Optional album/artist searches for Lidarr (`MUSIC_ENABLED=true`).
 - Exact title/year matching with optional TMDB aliases.
 - Spanish, English, dual and multi-language hints without guessing when metadata is absent.
 - Nested season detection and selective downloads when several seasons share one folder.
@@ -67,6 +68,21 @@ Add a **qBittorrent** download client:
 
 When Arr sees a different download path than AirDC++, add a Remote Path Mapping whose host exactly matches the download client host, whose remote path is `SAVE_PATH`, and whose local path is the same directory as mounted in Arr.
 
+## Lidarr (optional, `MUSIC_ENABLED=true`)
+
+Music support is disabled by default. When enabled, the caps advertise `music-search` (`q,artist,album`) and the Audio categories `3000`, `3010` and `3040`.
+
+- Add a **Torznab** indexer with the same URL and API key, categories Audio / `3000`, `3010`, `3040`.
+- Add the **qBittorrent** download client with category `lidarr`, and add `lidarr` to `DOWNLOAD_CATEGORIES`.
+
+How results are found and named:
+
+- Only folders are searched (an album is a folder): first `artist album`, then `album` alone when the title is not too generic.
+- The album must appear in the folder name as whole words (`Ten` does not match `Ten Summoner's Tales`; in `Metallica - Load` the album is `Load`). The artist must be in the folder name or in a parent folder (`/Music/Artist/1991 - Album/`). Videos, discographies (when an album was requested) and folders under 5 MB are discarded.
+- When the folder name does not state the codec, the bridge browses that folder's partial file list (up to `MUSIC_INSPECT_MAX` folders) to count tracks and detect the dominant codec.
+- Each result gets a Lidarr-friendly name, e.g. `/Music/Metallica/1991 - Metallica/` becomes `Metallica - Metallica (1991) [FLAC]`. The exact folder is downloaded from the user that shares it.
+- AirDC++ file lists do not include bitrates, so an MP3 folder is labelled `[MP3]` and Lidarr reports it as *Unknown* quality unless the folder name states the bitrate (`320`, `V0`...). FLAC and other lossless codecs are recognised.
+
 If containers share a Docker network, use the service name and internal port instead: `airdcpp-bridge:8000`. `PUBLIC_URL` must still be an address that Radarr/Sonarr can reach when downloading an indexer result.
 
 ## Configuration
@@ -96,6 +112,8 @@ If containers share a Docker network, use the service name and internal port ins
 | `SEASON_INSPECT_MAX` | no | `10` | Ambiguous folders inspected per season search (0–200) |
 | `SEASON_INSPECT_TIMEOUT` | no | `5` | File-list inspection timeout in seconds (1–120) |
 | `SEASON_INSPECT_CONCURRENCY` | no | `3` | Concurrent file-list inspections per season search (1–16) |
+| `MUSIC_ENABLED` | no | `false` | Enables Lidarr album/artist searches (`t=music`, Audio categories) |
+| `MUSIC_INSPECT_MAX` | no | `5` | Album folders whose file list is inspected to detect the codec (0–50) |
 | `LOG_LEVEL` | no | `INFO` | Python logging level |
 | `ALLOW_INSECURE` | no | `false` | Disables bridge authentication; isolated test networks only |
 

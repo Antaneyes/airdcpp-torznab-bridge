@@ -3,7 +3,7 @@ from fastapi import APIRouter, Request, Response
 from app.core.security import is_valid_api_key
 from app.models import SearchResult
 from app.services.airdcpp import AirDCError
-from app.utils.xml import caps_xml, error_xml, feed_xml
+from app.utils.xml import caps_xml, error_xml, feed_xml, result_category
 
 router = APIRouter()
 
@@ -29,6 +29,8 @@ async def torznab(
     imdbid: str | None = None,
     tmdbid: str | None = None,
     tvdbid: str | None = None,
+    artist: str | None = None,
+    album: str | None = None,
     season: str | None = None,
     ep: str | None = None,
     limit: str | None = None,
@@ -39,8 +41,10 @@ async def torznab(
     if not is_valid_api_key(apikey, settings):
         return Response(error_xml(100, "API key inválida"), status_code=401, media_type="application/xml")
     if t == "caps":
-        return Response(caps_xml(), media_type="application/xml")
-    if t not in {"search", "tvsearch", "movie", "movie-search"}:
+        return Response(caps_xml(settings.music_enabled), media_type="application/xml")
+    # Con la música desactivada, t=music sigue siendo una operación no soportada (como antes).
+    music_request = settings.music_enabled and t in {"music", "audio"}
+    if not music_request and t not in {"search", "tvsearch", "movie", "movie-search"}:
         return Response(error_xml(200, "Operación no soportada"), status_code=400, media_type="application/xml")
     parsed_season, season_ok = _parse_optional_non_negative_int(season)
     parsed_ep, ep_ok = _parse_optional_non_negative_int(ep)
@@ -48,8 +52,13 @@ async def torznab(
     parsed_offset, offset_ok = _parse_optional_non_negative_int(offset)
     if not all((season_ok, ep_ok, limit_ok, offset_ok)):
         return Response(error_xml(201, "Parámetro numérico inválido"), status_code=400, media_type="application/xml")
-    effective_cat = cat or ("5000" if t == "tvsearch" or parsed_season is not None else "2000")
-    if not any((q, imdbid, tmdbid, tvdbid)):
+    if music_request:
+        effective_cat = cat or "3000"
+    else:
+        effective_cat = cat or ("5000" if t == "tvsearch" or parsed_season is not None else "2000")
+    # t=search con categoría de audio (p. ej. Lidarr sin "music-search" en caps) también es música.
+    is_music = settings.music_enabled and (music_request or result_category(effective_cat) == "3000")
+    if not any((q, imdbid, tmdbid, tvdbid, artist if is_music else None, album if is_music else None)):
         validation = SearchResult(
             release_id="0" * 40,
             name="[AirDC++ Bridge] Resultado de validación (no descargar)",
@@ -60,9 +69,14 @@ async def torznab(
         xml = feed_xml([validation], base_url, apikey, effective_cat, parsed_season, parsed_ep)
         return Response(xml, media_type="application/xml")
     try:
-        results = await request.app.state.search_service.search(
-            q, effective_cat, imdbid, tmdbid, tvdbid, parsed_season, parsed_ep
-        )
+        if is_music:
+            results = await request.app.state.music_service.search(q, artist, album)
+        elif result_category(effective_cat) == "3000":
+            results = []
+        else:
+            results = await request.app.state.search_service.search(
+                q, effective_cat, imdbid, tmdbid, tvdbid, parsed_season, parsed_ep
+            )
         start = parsed_offset or 0
         if parsed_limit is not None:
             results = results[start : start + min(parsed_limit, 1000)]

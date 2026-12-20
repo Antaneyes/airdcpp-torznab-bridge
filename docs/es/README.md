@@ -58,6 +58,21 @@ Cliente de descarga **qBittorrent**:
 - Categoría: `radarr` o `sonarr`; debe figurar en `DOWNLOAD_CATEGORIES`.
 - Desactiva la descarga secuencial y la prioridad de primera/última pieza.
 
+## Lidarr (opcional, `MUSIC_ENABLED=true`)
+
+La música está desactivada por defecto. Al activarla, las caps anuncian `music-search` (`q,artist,album`) y las categorías de audio `3000`, `3010` y `3040`.
+
+- Indexador **Torznab** con la misma URL y API key, categorías Audio / `3000`, `3010`, `3040`.
+- Cliente **qBittorrent** con la categoría `lidarr`, que debe figurar en `DOWNLOAD_CATEGORIES`.
+
+Cómo se buscan y se nombran los resultados:
+
+- Solo se buscan carpetas (un álbum es una carpeta): primero `artista álbum` y luego `álbum` si el título no es demasiado genérico.
+- El álbum debe estar en el nombre de la carpeta como palabras completas (`Ten` no acepta `Ten Summoner's Tales`; en `Metallica - Load` el álbum es `Load`). El artista, en el nombre o en una carpeta superior (`/Música/Artista/1991 - Álbum/`). Se descartan vídeos, discografías (si se pidió un álbum) y carpetas de menos de 5 MB.
+- Si el nombre no declara el códec, el bridge abre la lista parcial de esa carpeta (hasta `MUSIC_INSPECT_MAX` carpetas) para contar pistas y detectar el códec dominante.
+- Cada resultado recibe un nombre que Lidarr entiende: `/Música/Metallica/1991 - Metallica/` pasa a `Metallica - Metallica (1991) [FLAC]`. Se descarga la carpeta exacta del usuario que la comparte.
+- Las listas de AirDC++ no incluyen la tasa de bits: una carpeta de MP3 se etiqueta `[MP3]` y Lidarr la marca con calidad *Unknown* salvo que el nombre indique la tasa (`320`, `V0`...). FLAC y otros formatos sin pérdida se reconocen.
+
 Entre contenedores de la misma red puedes usar `airdcpp-bridge:8000`. Configura `PUBLIC_URL` con una dirección que Arr pueda usar para obtener el resultado.
 
 Si `SAVE_PATH` no coincide con la ruta visible en Arr, crea un Remote Path Mapping. El host debe coincidir exactamente con el cliente de descarga, la ruta remota será `SAVE_PATH` y la local será el montaje equivalente dentro de Arr.
@@ -72,6 +87,7 @@ Si `SAVE_PATH` no coincide con la ruta visible en Arr, crea un Remote Path Mappi
 - `DOWNLOAD_CATEGORIES`: categorías aceptadas, separadas por comas.
 - `PUBLIC_URL`: URL del bridge usada en enlaces de descarga.
 - `AIRDCPP_WEB_URL`: activa enlaces navegables a carpetas de AirDC++.
+- `MUSIC_ENABLED`, `MUSIC_INSPECT_MAX`: búsquedas de álbumes para Lidarr (desactivadas por defecto).
 - `ALLOW_FILE_DELETE`: permite borrar datos solo cuando Arr lo solicita expresamente; predeterminado `false`.
 - `ALLOW_INSECURE`: desactiva la autenticación; úsalo solo para pruebas en redes aisladas.
 
