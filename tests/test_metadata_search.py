@@ -487,3 +487,22 @@ async def test_search_by_tvdb_id_filters_after_the_shared_cache():
     assert air.calls == 1
     assert [r.name for r in by_id] == ["Genesis (2026) S01 1080p SPANISH"]
     assert len(by_query) == 2
+
+
+def test_identity_writes_spanish_season_markers_as_sonarr_expects():
+    metadata = MediaMetadata(["The Rookie"], canonical_title="The Rookie", year=2018)
+    names = [
+        "The Rookie (2018) T2 [WEB-DL AMZN 1080p h264 Dual DD 5.1 Sub][ShareRip-GrupoHDS]",
+        "The Rookie - Temporada 2 [1080p]",
+        "The Rookie T3 1080p",
+        "The Rookie (2018) S02 1080p",
+    ]
+    kept = SearchService._apply_identity(
+        [_result(n) for n in names], metadata.titles, "tv", metadata, None, None, "350665", 2
+    )
+    assert [r.name for r in kept] == [
+        "The Rookie (2018) S02 [WEB-DL AMZN 1080p h264 Dual DD 5.1 Sub][ShareRip-GrupoHDS]",
+        "The Rookie (2018) - S02 [1080p]",
+        "The Rookie (2018) T3 1080p",
+        "The Rookie (2018) S02 1080p",
+    ]

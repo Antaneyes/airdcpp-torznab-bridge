@@ -45,6 +45,8 @@ _TITLE_BOUNDARY_RE = re.compile(
 _EXTERNAL_ID_TAG_RE = re.compile(
     r"\s*[\{\[\(]\s*(tvdb|tmdb|imdb)(?:id)?\s*[-=:\s]\s*(tt\d+|\d+)\s*[\}\]\)]", re.IGNORECASE
 )
+_SEASON_MARKER_RE = re.compile(r"\bS\d{1,2}(?:E\d{1,3})?\b|\b\d{1,2}x\d{2,3}\b", re.IGNORECASE)
+_SPANISH_SEASON_RE = re.compile(r"\b(?:T|Temp\.?|Temporada)\s*(\d{1,2})\b", re.IGNORECASE)
 _IGNORED_IDENTITY_WORDS = frozenset({"mkv", "mp4", "avi", "m4v", "mov", "wmv", "mpg", "mpeg"})
 _EXTERNAL_ID_PREFIXES = frozenset({"tmdb", "imdb", "tvdb"})
 _LANGUAGE_NAMES = {
@@ -152,7 +154,7 @@ class SearchService:
 
         results = await self.cache.get_or_create(key, perform)
         # Tras la caché (compartida entre búsquedas por ID y por texto): lo que depende del ID pedido.
-        return self._apply_identity(results, titles, media_type, metadata, imdb_id, tmdb_id, tvdb_id)
+        return self._apply_identity(results, titles, media_type, metadata, imdb_id, tmdb_id, tvdb_id, season)
 
     @staticmethod
     def _apply_identity(
@@ -163,6 +165,7 @@ class SearchService:
         imdb_id: str | None,
         tmdb_id: str | None,
         tvdb_id: str | None,
+        season: int | None = None,
     ) -> list[SearchResult]:
         """Ajusta los resultados al ID que pidió el ARR, que el feed copia en cada resultado.
 
@@ -196,7 +199,7 @@ class SearchService:
             ):
                 rejected["year"] += 1
                 continue
-            display = _with_display_title(result, metadata.canonical_title, metadata.year, span, following)
+            display = _with_display_title(result, metadata.canonical_title, metadata.year, span, following, season)
             renamed += display is not result
             kept.append(display)
         if any(rejected.values()) or renamed:
@@ -483,6 +486,7 @@ def _with_display_title(
     year: int | None,
     span: tuple[int, int] | None,
     following: str | None,
+    season: int | None = None,
 ) -> SearchResult:
     """Título que reconoce Sonarr: «Título canónico (año de estreno)» + el resto del nombre, sin etiquetas de ID.
 
@@ -503,6 +507,11 @@ def _with_display_title(
         rest = _drop_unopened_closers(rest, name[: span[0]])
         renamed = head + (rest if not rest or rest[0] in " ._-[({" else " " + rest)
     renamed = " ".join(_EXTERNAL_ID_TAG_RE.sub("", renamed).split())
+    if season is not None and not _SEASON_MARKER_RE.search(renamed):
+        # Sonarr no entiende «T2» ni «Temporada 2»: se pone «S02» (solo si es la temporada pedida).
+        renamed = _SPANISH_SEASON_RE.sub(
+            lambda m: f"S{season:02d}" if int(m.group(1)) == season else m.group(0), renamed, count=1
+        )
     if not renamed or renamed == name:
         return result
     return result.model_copy(update={"name": renamed, "source_name": result.source_name or name})

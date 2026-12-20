@@ -9,6 +9,7 @@ All notable changes are documented here. This project follows semantic versionin
 - Searches by ID (`tvdbid`, `imdbid`, `tmdbid`) no longer return results that declare a different ID of the same kind in their name (`{tvdb-393542}`, `{Tvdb=408436}`, `[tmdbid-…]`, `{imdb-tt…}`). The feed stamps the requested ID on every result, so Sonarr grabbed a homonymous series (e.g. *Genesis* 2021 instead of *Genesis* 2026).
 - TV searches by ID also drop results whose title is followed by a premiere year more than one year away from the series' (homonyms without an ID tag).
 - TV searches by ID now publish a title Sonarr recognises: the canonical series title (TVMaze) with its premiere year, without ID tags, keeping season/episode, quality and language (`Mono Malo (2024) {Tvdb=408436} S01 …` → `Bad Monkey (2024) S01 …`). Before, Sonarr matched those releases only by ID and blocked automatic import (*importBlocked*). The real shared name is kept for the download.
+- In those titles, Spanish season markers (`T2`, `Temporada 2`) of the requested season are written as `S02`, which Sonarr parses.
 
 ## [2.1.0] - 2026-12-20
 
