@@ -2,16 +2,20 @@
 
 All notable changes are documented here. This project follows semantic versioning.
 
-## [Unreleased]
+## [2.1.0] - 2026-12-20
 
 ### Added
 
 - Optional music support for Lidarr (`MUSIC_ENABLED=false` by default): `t=music` / `t=audio` with `artist`, `album` and `q`, `music-search` in caps and Audio categories `3000`/`3010`/`3040`. Album folders are matched by album name (whole words, artist prefix and self-titled albums handled) and artist (folder name or parent folders), inspected through partial file lists to detect the codec (`MUSIC_INSPECT_MAX`, default `5`), renamed as `Artist - Album (Year) [Codec]` and downloaded as the exact source folder (#16).
+- New `COMPLETED_SEEDING` setting (default `false`) to choose between reporting finished downloads as `pausedUP` (Arr moves files and removes downloads) or legacy `uploading` (`true`, Arr copies/hardlinks and keeps them in AirDC++) (#15).
+
+### Changed
+
+- **Default behaviour for completed downloads:** completed downloads are now reported as `pausedUP` with the virtual ratio/seed limit reached (`COMPLETED_SEEDING=false`), allowing Radarr/Sonarr/Lidarr with *Remove Completed* enabled to move files instead of copying and clean up finished downloads from the queue. Set `COMPLETED_SEEDING=true` to preserve the previous `uploading` behaviour (#15).
 
 ### Fixed
 
-- Completed downloads were reported to Arr as `uploading` (seeding) with no ratio limit, so Radarr/Sonarr/Lidarr always copied (or hardlinked) the files instead of moving them and never removed the download, even with *Remove Completed* enabled. They are now reported as `pausedUP` with `ratio_limit` equal to the virtual `COMPLETED_RATIO`, which is what Arr requires to move and remove (`CanMoveFiles`/`CanBeRemoved`). The previous behaviour is available with `COMPLETED_SEEDING=true` (#15).
-- A download is now complete only when AirDC++ reports the bundle as `completed` (files in place and validated). Previously 99.9 % progress was enough, which could mark a large bundle as finished with tens of MB still pending (#15).
+- A download is now complete only when AirDC++ reports the bundle as `completed` (files in place and validated), capping progress below `1.0` while validating and handling `COMPLETED_RATIO=0` cleanly. Previously 99.9 % progress was enough, which could mark a large bundle as finished with tens of MB still pending (#15).
 - The Torznab `category` attribute now follows the requested category family (`2000`, `5000` or `3000`) instead of always reporting `2000` for non-TV requests. With music disabled, Audio category searches no longer return video results labelled as movies (#16).
 
 ## [2.0.1] - 2026-12-19
