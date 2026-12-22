@@ -187,7 +187,7 @@ class SearchService:
         if not expected:
             return results
         by_id = media_type == "tv"
-        phrases = _title_phrases(titles) if by_id else []
+        phrases = _title_phrases(titles)
         kept: list[SearchResult] = []
         rejected = {"id": 0, "year": 0}
         renamed = 0
@@ -195,10 +195,20 @@ class SearchService:
             if _has_conflicting_id(result.name, expected):
                 rejected["id"] += 1
                 continue
+            span, following = _title_span(result.name, phrases)
             if not by_id:
+                # Películas: el año que va justo detrás del título tiene que ser el de la película pedida
+                # («A Complete Unknown (2024)» no es «Complete Unknown» de 2016). Sin año, se acepta.
+                if (
+                    metadata.year
+                    and following
+                    and _YEAR_TOKEN_RE.fullmatch(following)
+                    and abs(int(following) - metadata.year) > 1
+                ):
+                    rejected["year"] += 1
+                    continue
                 kept.append(result)
                 continue
-            span, following = _title_span(result.name, phrases)
             name_year = _leading_year(result.name)
             if metadata.year and name_year and abs(name_year - metadata.year) > 1:
                 rejected["year"] += 1

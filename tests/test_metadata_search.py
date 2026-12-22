@@ -603,3 +603,26 @@ async def test_sonarr_metadata_title_wins_for_series_and_keeps_its_year():
     assert (await MetadataClient(broken).details(None, tvdb_id="1", media_type="tv")).canonical_title is None
     await http.aclose()
     await broken.aclose()
+
+
+def test_identity_for_movies_rejects_a_different_year_after_the_title():
+    metadata = MediaMetadata(["La perfecta desconocida", "Complete Unknown"], year=2016)
+    results = [
+        _result("A Complete Unknown (2024) [2160p WEB-DL HDR10 DV][Dual]"),
+        _result("Complete Unknown (2016) 1080p"),
+        _result("La perfecta desconocida [BDRip 720p].mkv"),
+        _result("Complete.Unknown.2017.1080p"),
+        _result("La perfecta desconocida (2025) 1080p"),
+    ]
+    kept = SearchService._apply_identity(results, metadata.titles, "movie", metadata, "tt4419684", None, None)
+    assert [r.name for r in kept] == [
+        "Complete Unknown (2016) 1080p",
+        "La perfecta desconocida [BDRip 720p].mkv",
+        "Complete.Unknown.2017.1080p",
+    ]
+    # Un año que forma parte del título no cuenta como año de la película.
+    odyssey = MediaMetadata(["2001: A Space Odyssey"], year=1968)
+    kept = SearchService._apply_identity(
+        [_result("2001 A Space Odyssey (1968) 1080p")], odyssey.titles, "movie", odyssey, "tt0062622", None, None
+    )
+    assert len(kept) == 1
