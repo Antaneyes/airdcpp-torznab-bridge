@@ -2,6 +2,25 @@
 
 All notable changes are documented here. This project follows semantic versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- Searches by ID (`tvdbid`, `imdbid`, `tmdbid`) no longer return results that declare a different ID of the same kind in their name (`{tvdb-393542}`, `{Tvdb=408436}`, `[tmdbid-…]`, `{imdb-tt…}`). The feed stamps the requested ID on every result, so Sonarr grabbed a homonymous series (e.g. *Genesis* 2021 instead of *Genesis* 2026).
+- TV searches by ID also drop results whose first year (before the season marker) is more than one year away from the series' premiere year (homonyms without an ID tag).
+- TV searches by ID now publish a title Sonarr recognises: the series title as Sonarr knows it (Sonarr's public metadata service, SkyHook, by TVDB ID; then the TMDB `en-US` title and the TVMaze name as fallbacks) with its premiere year, without ID tags, keeping season/episode, quality and language (`Mono Malo (2024) {Tvdb=408436} S01 …` → `Bad Monkey (2024) S01 …`). Before, Sonarr matched those releases only by ID and blocked automatic import (*importBlocked*). The real shared name is still used to find the source; the clean title is stored as the release name, so it is also the download name Arr sees in the client.
+- Movie searches by ID drop results whose year right after the title is more than one year away from the movie's release year (`A Complete Unknown (2024)` when *Complete Unknown* (2016) was requested). Results without a year are kept.
+- Movie searches by ID no longer accept a result that only matches the root of the title (`Océanos con David Attenborough (2025)` when *David Attenborough: A Life on Our Planet* (2020) was requested): it must start with that root and carry the movie's year, or declare the requested ID. Those discarded results no longer stop the search before the full title is tried.
+- A year that belongs to the movie title (`Blade Runner 2049 (2017)`) is no longer taken for its release year.
+- A movie whose title ends in a year-like number (`Blade Runner 2049`) no longer accepts results with neither that number, nor the release year, nor the requested ID (`Blade Runner [1080p]`).
+- Movies and series titled with just a year (`1917`, `2012`, `1923`) are now found; before, every result was discarded. Movies must start with the title and also carry the release year or the requested ID.
+- TV searches by ID for a series that shares its title with another one (TVDB adds the year: *Scrubs (2026)*) drop results without a year that were shared before the requested season or episode aired, or whose date is unknown (season 2 of the original *Scrubs*).
+- In those titles, Spanish season markers (`T2`, `Temporada 2`) of the requested season are written as `S02`, which Sonarr parses.
+
+### Added
+
+- Every result dropped because it is not the requested movie or series is logged with its name, reason (`id`, `year`, `title`, `date`) and share date. The relevance filter also logs a sample of up to 10 names per reason.
+
 ## [2.1.0] - 2026-12-20
 
 ### Added
