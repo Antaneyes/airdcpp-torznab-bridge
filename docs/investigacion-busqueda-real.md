@@ -160,11 +160,59 @@ Todas las pruebas de verificación se ejecutaron contra el hub real con el códi
 
 ---
 
-## 6. Validación técnica y posibles líneas futuras
+## 6. Ronda 2: consultas reales de *arr y taxonomía de carpetas desordenadas en series
 
-- **Tests unitarios:** `74 passed` (se añadieron pruebas de regresión para todos los casos descubiertos en vivo).
+En una segunda fase se analizaron los logs reales de Sonarr y Radarr (para ver las URLs exactas que envían al bridge), se abrió y recorrió el árbol real (hasta 2 niveles de profundidad, cerrando cada lista al terminar) de **12 series reales** con organización caótica en el hub (`La que se avecina`, `Aquí no hay quien viva`, `Breaking Bad`, `Stranger Things`, `Friends`, `Los Simpson`, `Perdidos`, `Dragon Ball Z`, `South Park`, `Prison Break`, `Dexter`, `The Walking Dead`) y se contrastaron **11 consultas exactas tipo Sonarr/Radarr** frente al contenido real del hub.
+
+### 6.1. Diferencias detectadas en cómo consulta *arr vs. qué hace el bridge
+
+1. **Sonarr v4 soporta `tmdbid` en `tv-search`**, pero `caps_xml()` solo anunciaba `q,season,ep,imdbid,tvdbid`.
+2. **Búsquedas solo por `tvdbid` o con `imdbid` sin enlace en TMDB/TVMaze:**
+   - `MetadataClient._tmdb_details` no consultaba TMDB `/3/find/{tvdb_id}?external_source=tvdb_id`: buscar `Game of Thrones` solo por `tvdbid=121361` no resolvía *"Juego de tronos"* y devolvía 3 bandas sonoras (`OST` / `[FLAC]`) de 5 resultados.
+   - `MetadataClient._tvmaze_titles` solo probaba `imdb` si llegaban `imdbid` + `tvdbid`, sin fallback a `thetvdb` ante `404`: en anime como `Dragon Ball Z` (`imdbid=tt0214341&tvdbid=81472`) tanto TMDB como TVMaze devolvían vacío → **0 resultados en 0,28 s**.
+3. **Sonarr envía años en `q` para series (`q=Shogun 2024`, `q=Infamy 2026`):**
+   - El bridge tomaba `query_year` como `year` obligatorio también en TV, descartando cualquier temporada/episodio cuyo nombre no repitiera el año (`Shogun.S01.2160p.WEB-DL`). En series ese año debe usarse solo como `tv_first_air_year` para descartar remakes anteriores (`Shogun 1980`) y retirarse de la primera variante enviada al hub.
+4. **Radarr en fallback `t=search` envía `q` sin tildes ni `ñ` ni dos puntos** (`El senor de los anillos La comunidad del anillo 2001`): verificado en vivo que TMDB `/3/search/movie` lo resuelve bien a `tmdb-120` y recupera 30 resultados limpios.
+
+### 6.2. Taxonomía real de carpetas desordenadas en el hub DC++
+
+| Patrón real encontrado en el hub | Ejemplos reales observados | Qué pasaba antes | Solución aplicada |
+|---|---|---|---|
+| **Carpeta de temporada única que miente (varias temporadas planas)** | `The walking dead (2010) T6 [Bdrip 1080p]` (211,07 GB, contiene **T6 y T7 mezcladas**) | Aceptada a ciegas por `T6` (descargaba 211 GB con T7 dentro) | Carpetas explícitas sospechosas (`dirs ≥ 1`, `files ≥ 25` o `size ≥ 80 GiB`) se inspeccionan y se reemplazan por bundle selectivo (`selected_files`) con **solo T6** (134,09 GB, 16 eps) |
+| **Carpeta de temporada única con otra temporada en subcarpeta** | `La que se avecina T11 [HDTV 1080i]` (151,95 GB, archivos `.ts` de T11 + subcarpeta `Temporada 12` de 98,59 GB) | Aceptada a ciegas descargando T11+T12 (y `.ts` ni siquiera estaba en `VIDEO_EXTENSIONS`) | Añadido `.ts`/`.webm`; al detectar subcarpetas en raíz explícita, crea bundle selectivo solo con los 13 `.ts` de T11 (**53,37 GB**, sin `Temporada 12`) |
+| **Carpeta de temporada única mentirosa con toda la serie sin numerar por temporada** | `Season 2 - Dragon Ball Z` (69,18 GB, **291 archivos** `Dragon Ball Z 001..291.mkv`) | Aceptada a ciegas como Temporada 2 | Inspección distingue `invalid` (lista leída y contenido no válido) frente a `unavailable` (usuario offline) y suprime la carpeta mentirosa |
+| **Packs multitemporada que engañan al regex de temporada única** | `Breaking Bad [Las 5 Temp.]`, `Dexter [Las 8 Temp.]`, `Lost [Las 6 Temp.]`, `Stranger Things [Temp. 1 a 3]` (lleva T1–T5), `Los.Simpson.S09-12`, `Dragon Ball Z S01-S09` (398 GB) | Aceptados a ciegas al buscar S05/S08/S06/S01/S09 y saltados al buscar el resto de temporadas | Nuevo `MULTI_SEASON_RE` / `is_multi_season_name`: nunca se aceptan a ciegas; siempre pasan a inspección para extraer la subcarpeta o los archivos de la temporada exacta y limpian el rango del título sintético |
+| **Carpeta de temporada anidada a 2 niveles por calidad** | `La que se avecina [tvdb=82753]/Temporada 11/1080p/`, `The Walking Dead [tvdb=153021]/Temporada 6/1080p/`, `Los Simpson [tvdb=71663]/Temporada 10/1080p/`, `Aquí no hay quien viva [tvdb=80103]/Temporada 1/360p/` | `_inspect_partial_filelist` veía 0 vídeos en `Temporada X/` y devolvía `None` | Descenso automático de 1 nivel extra si la subcarpeta de temporada tiene 0 vídeos y 1 sola subcarpeta no-Extras/`@eaDir`, heredando su nombre (`1080p`) en el sufijo técnico |
+| **Temporada con subcarpeta `Extras` o `@eaDir`** | `Breaking Bad T3` (subcarpetas `Extras` 5,1 GB + `@eaDir`), `Perdidos T4` (`Extras` 8,58 GB), `Los Simpson - Temporada 11/Temporada 11 - Extras` | Descargaba GB de extras/`@eaDir`, o podía elegir `Temporada 11 - Extras` como `target` | Ignora `Extras`/`@eaDir` al elegir `target` y genera bundle selectivo solo con episodios cuando hay subcarpetas en raíz |
+| **Episodios combinados (dobles/triples) y `S00EP01`** | `Friends 10X17x18 El Último.mkv`, `Friends 9X23x24.mkv`, `Breaking Bad S00EP01.mp4` | `10X17x18` no casaba `episode_marker` y dejaba hueco en `1..18`, descartando toda la temporada | Nuevo `episode_markers()` que extrae todos los episodios cubiertos (`10x17x18` → `[(10,17),(10,18)]`, `S01E01E02`, `S01E01-E02`, `1x01-02`, `S00EP01`) |
+| **Un vídeo extra o especiales `S00` dentro de una subcarpeta de temporada** | `Prison Break/Temporada 4/` (22 eps + `Evasion Final.mkv`), `Aquí no hay quien viva/T03/` (`seasons=[0, 3]`) | Un solo vídeo extra o especial `0x` invalidaba toda la temporada | En subcarpeta `target` explícita se toleran especiales `S00` y hasta 1–2 extras sin numerar (≤ 20 % del total) |
+| **Subcarpeta explícita con archivos solo numerados** | `Aquí no hay quien viva/Temporada 1/` (`01 - Érase una mudanza.mkv`..`17`), `Temporada 2/` (`18 - ...`..`31`) | Sin `1x`/`S01` en el archivo se descartaban las 5 temporadas | Dentro de una subcarpeta `target` explícita sin otras temporadas, se acepta secuencia contigua limpia `^\d{1,3}[-._ )]` (`1..N` o absoluta `K..K+N-1`) |
+| **Bandas sonoras colándose en TV** | `Game of Thrones Season 1 (2011) OST` (80 MB), `Game of Thrones - Season 1 soundtrack [FLAC]` (310 MB), `VA - Dexter Season 5 [FLAC]` (370 MB) | Aceptadas como packs de temporada | Rechazo de carpetas con marcadores de audio (`OST`/`BSO`/`Soundtrack`/`FLAC`/`MP3`) y mínimo de 200 MiB para carpetas de temporada |
+
+### 6.3. Verificación en vivo antes vs. después (Ronda 2 — 11 casos *arr)
+
+| Consulta tipo *arr | Antes de Ronda 2 | Después de Ronda 2 |
+|---|---|---|
+| Sonarr `La que se avecina` S11 (`tvdb+imdb+tmdb`) | 9 resultados (incluía `T11` de **151,95 GB** con `Temporada 12` dentro; perdía `Temporada 11/1080p/`) | **10 resultados**: `T11` saneado a **53,37 GB (`sel=13` `.ts`)** sin T12 + recuperado `Temporada 11/1080p/` (83,45 GB) |
+| Sonarr `Game of Thrones` S01 (solo `tvdbid=121361`) | 5 resultados (**3 eran OST/FLAC**, sin *"Juego de tronos"*) | **12 packs limpios** de *"Juego de tronos"* (incl. 4K Remux 251,8 GB), **0 bandas sonoras** |
+| Sonarr `Dragon Ball Z` S01 (`imdbid+tvdbid`) | **0 resultados** (`titles=[]`) | **7 packs S01 limpios** (incl. 4K UHDRemux y `sel=39`), **0 fugas de `S01-S09` (398 GB)** |
+| Sonarr `Breaking Bad` S05 | Colaba `[Las 5 Temp.] [Serie Completa]` (45,25 GB) | **11 packs S05 puros**, `T5` saneado (`sel=8` sin `Extras`/`@eaDir`), **0 fugas de serie completa** |
+| Sonarr `The Walking Dead` S06 | Colaba `T6` de **211,07 GB** (T6+T7 mezcladas) | **9 packs S06 puros**: `T6` saneado a **134,09 GB (`sel=16`)** + recuperado `Temporada 6/1080p/` (76,80 GB) |
+| Sonarr `Shogun 2024` S01 (`q` con año) | 7 resultados (perdía lanzamientos sin `2024`) | **10 resultados 2024 puros** (recupera `Shogun S01` sin año, sigue descartando 1980) |
+| Sonarr `Aquí no hay quien viva` S01 | 9 resultados (perdía `01 - Érase...` y `Temporada 1/360p/`) | **11 packs S01**: recupera ambos (`9,13 GB` solo numerados + `9,30 GB` anidado `360p/`) |
+| Sonarr `Friends` S10 | — | **8 packs S10 limpios** (incl. `sel=17` con episodio combinado) |
+| Sonarr `Prison Break` S04 | — | **7 packs S04 limpios** |
+| Sonarr `Los Simpson` S10 | — | **11 packs S10 limpios** (incl. anidado `1080p/` y `sel=23`) |
+| Radarr `t=search` sin tildes (`El senor de los anillos... 2001`) | 30 resultados | **30 resultados limpios** |
+
+---
+
+## 7. Validación técnica y posibles líneas futuras
+
+- **Tests unitarios:** `77 passed` (cobertura de regresión para Ronda 1 y Ronda 2).
 - **Calidad estática:** `ruff check app tests` limpio y `pyright` con `0 errors, 0 warnings`.
 - **Ideas futuras detectadas durante la investigación:**
   - Inspección opcional de subcarpetas `CD1`/`CD2` en `MusicSearchService` cuando un álbum multidisco no tiene archivos de audio en su raíz.
-  - Opcionalmente detectar idiomas adicionales (`French`, `Japanese`, `German`, `Italian`, `Korean`) en `detect_languages` cuando aparezcan explícitos en etiquetas tipo `(es,fr)` o `(es,jp)` para usuarios con perfiles de idioma original en Radarr/Sonarr.
+  - Detección opcional de idiomas adicionales (`French`, `Japanese`, `German`, `Italian`, `Korean`) en `detect_languages` cuando aparezcan explícitos en etiquetas tipo `(es,fr)` o `(es,jp)`.
   - Exponer `MAX_QUEUE_WAIT` como variable de entorno configurable por si un hub usa intervalos anti-flood superiores a 30 s.
+  - Fallback opcional de baja prioridad para buscar una temporada `N+1` escondida dentro de una carpeta etiquetada como temporada `N` con subcarpetas (p. ej. `Temporada 12` dentro de `T11`) si no hubiera fuentes limpias para `N+1`.

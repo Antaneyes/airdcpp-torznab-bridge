@@ -1,6 +1,8 @@
 from app.utils.text import (
     clean_search_pattern,
     detect_languages,
+    episode_markers,
+    is_multi_season_name,
     normalize_text,
     search_variants,
     season_pattern,
@@ -59,3 +61,15 @@ def test_normalization_and_variants():
         "Spanish",
         "English",
     ]
+    assert is_multi_season_name("Breaking Bad [Las 5 Temp.] [Serie Completa]")
+    assert is_multi_season_name("Stranger Things [Temp. 1 a 3] [Temp. Completas]")
+    assert is_multi_season_name("Los.Simpson.S09-12.DSN+.WEBDL.1080p")
+    assert is_multi_season_name("Dragon Ball Z (1989) S01-S09 BluRay 1080p")
+    assert is_multi_season_name("Game of Thrones (Season 1-3)")
+    assert not is_multi_season_name("Friends 6ª Temporada Completa [HDTV 720p]")
+    assert not is_multi_season_name("Stranger Things T3 Completa 4k")
+    assert episode_markers("Friends 10X17x18 El Último.mkv") == [(10, 17), (10, 18)]
+    assert episode_markers("Show.S01E01E02.1080p.mkv") == [(1, 1), (1, 2)]
+    assert episode_markers("Show.S01E01-E03.1080p.mkv") == [(1, 1), (1, 2), (1, 3)]
+    assert episode_markers("Breaking Bad S00EP01 Especial.mp4") == [(0, 1)]
+    assert search_variants(["Shogun 2024"], None)[0] == "Shogun"

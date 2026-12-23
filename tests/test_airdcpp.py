@@ -1025,3 +1025,214 @@ async def test_season_inspection_skips_other_seasons_non_tv_paths_and_uses_folde
     assert len(inspected) == 1
     assert inspected[0]["_verified_display"] == "Chernobyl (2019) [4K DV] S01 2160p DDP 5.1 H.265"
     await http.aclose()
+
+
+async def test_messy_tv_folders_mixed_explicit_nested_quality_multiep_and_numbered():
+    # 1. Carpeta explícita mentirosa ("T6" con S06 + S07 mezcladas) -> reemplazada por bundle selectivo S06.
+    # 2. Carpeta "T11" con archivos .ts y subcarpeta "Temporada 12" -> bundle selectivo S11 sin T12.
+    # 3. Carpeta "Season 2 - Dragon Ball Z" con 291 archivos 001..291 -> suprimida (inválida).
+    # 4. Pack multitemporada "[Las 5 Temp.]" -> inspeccionado para S05 con nombre limpio.
+    # 5. Carpeta anidada 2 niveles ("Temporada 11/1080p/") y ficheros solo numerados ("01 - ...").
+    locations: dict[str, str] = {}
+
+    def handler(request: httpx.Request):
+        path = request.url.path
+        if path == "/api/v1/filelists" and request.method == "GET":
+            return httpx.Response(200, json=[])
+        if path == "/api/v1/filelists" and request.method == "POST":
+            body = request.read().decode()
+            import json
+
+            payload = json.loads(body)
+            cid = payload["user"]["cid"]
+            locations[cid] = payload["directory"]
+            return httpx.Response(200, json={"id": cid})
+        if path.startswith("/api/v1/filelists/") and path.endswith("/directory"):
+            cid = path.split("/")[4]
+            import json
+
+            locations[cid] = json.loads(request.read().decode())["list_path"]
+            return httpx.Response(204)
+        if path.startswith("/api/v1/filelists/") and "/items/" in path:
+            cid = path.split("/")[4]
+            loc = locations[cid]
+            if cid == "CID-T6":
+                return httpx.Response(
+                    200,
+                    json={
+                        "list_path": loc,
+                        "items": [
+                            {
+                                "name": f"TWD {s}x0{e}.mkv",
+                                "size": 500,
+                                "tth": f"TTH-{s}-{e}",
+                                "type": {"id": "file"},
+                            }
+                            for s in (6, 7)
+                            for e in (1, 2)
+                        ],
+                    },
+                )
+            if cid == "CID-T11":
+                return httpx.Response(
+                    200,
+                    json={
+                        "list_path": loc,
+                        "items": [
+                            {"name": "LQSA 11x01.ts", "size": 500, "tth": "TS1", "type": {"id": "file"}},
+                            {"name": "LQSA 11x02.ts", "size": 500, "tth": "TS2", "type": {"id": "file"}},
+                            {
+                                "name": "Temporada 12",
+                                "path": "/LQSA T11/Temporada 12/",
+                                "size": 9000,
+                                "type": {"id": "directory", "files": 16},
+                            },
+                        ],
+                    },
+                )
+            if cid == "CID-DBZ":
+                return httpx.Response(
+                    200,
+                    json={
+                        "list_path": loc,
+                        "items": [
+                            {"name": f"Dragon Ball Z {n:03d}.mkv", "size": 200, "tth": f"D{n}", "type": {"id": "file"}}
+                            for n in range(1, 30)
+                        ],
+                    },
+                )
+            if cid == "CID-NESTED":
+                if loc == "/Show/":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "list_path": loc,
+                            "items": [
+                                {
+                                    "name": "Temporada 11",
+                                    "path": "/Show/Temporada 11/",
+                                    "size": 1000,
+                                    "type": {"id": "directory", "files": 0, "directories": 1},
+                                }
+                            ],
+                        },
+                    )
+                if loc == "/Show/Temporada 11/":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "list_path": loc,
+                            "items": [
+                                {
+                                    "name": "1080p",
+                                    "path": "/Show/Temporada 11/1080p/",
+                                    "size": 1000,
+                                    "type": {"id": "directory", "files": 3, "directories": 0},
+                                }
+                            ],
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "list_path": loc,
+                        "items": [
+                            {"name": "01 - Piloto.mkv", "size": 300, "tth": "N1", "type": {"id": "file"}},
+                            {"name": "02 - Segundo.mkv", "size": 300, "tth": "N2", "type": {"id": "file"}},
+                            {"name": "03 - Tercero.mkv", "size": 300, "tth": "N3", "type": {"id": "file"}},
+                        ],
+                    },
+                )
+        if path.startswith("/api/v1/filelists/") and request.method == "GET":
+            cid = path.split("/")[4]
+            return httpx.Response(200, json={"state": {"id": "loaded"}, "location": {"path": locations[cid]}})
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    client, http = make_client(handler)
+
+    # Caso T6 mezclado S06 + S07
+    raw_t6 = [
+        {
+            "id": 1,
+            "name": "The walking dead (2010) T6 [Bdrip 1080p]",
+            "path": "/TWD T6/",
+            "size": 211 * 1024**3,
+            "type": {"id": "directory", "files": 32, "directories": 0},
+            "users": {"count": 1, "user": {"cid": "CID-T6", "hub_url": "adc://hub"}},
+        }
+    ]
+    res_t6 = client._convert_results(
+        await client._inspect_ambiguous_season_folders(raw_t6, "The Walking Dead", 6), "The Walking Dead", 6, ()
+    )
+    assert len(res_t6) == 1
+    assert res_t6[0].size == 1000
+    assert [f["name"] for f in res_t6[0].selected_files] == ["TWD 6x01.mkv", "TWD 6x02.mkv"]
+
+    # Caso T11 con .ts y subcarpeta Temporada 12
+    raw_t11 = [
+        {
+            "id": 2,
+            "name": "La que se avecina T11",
+            "path": "/LQSA T11/",
+            "size": 152 * 1024**3,
+            "type": {"id": "directory", "files": 29, "directories": 1},
+            "users": {"count": 1, "user": {"cid": "CID-T11", "hub_url": "adc://hub"}},
+        }
+    ]
+    res_t11 = client._convert_results(
+        await client._inspect_ambiguous_season_folders(raw_t11, "La que se avecina", 11), "La que se avecina", 11, ()
+    )
+    assert len(res_t11) == 1
+    assert [f["name"] for f in res_t11[0].selected_files] == ["LQSA 11x01.ts", "LQSA 11x02.ts"]
+
+    # Caso Season 2 mentiroso con 291 archivos sin S02
+    raw_dbz = [
+        {
+            "id": 3,
+            "name": "Season 2 - Dragon Ball Z",
+            "path": "/Season 2 - DBZ/",
+            "size": 69 * 1024**3,
+            "type": {"id": "directory", "files": 291, "directories": 0},
+            "users": {"count": 1, "user": {"cid": "CID-DBZ", "hub_url": "adc://hub"}},
+        }
+    ]
+    res_dbz = client._convert_results(
+        await client._inspect_ambiguous_season_folders(raw_dbz, "Dragon Ball Z", 2), "Dragon Ball Z", 2, ()
+    )
+    assert res_dbz == []
+
+    # Caso carpeta anidada 2 niveles Temporada 11/1080p/ + ficheros solo numerados
+    raw_nested = [
+        {
+            "id": 4,
+            "name": "Show (2007)",
+            "path": "/Show/",
+            "size": 500 * 1024**3,
+            "type": {"id": "directory", "files": 200, "directories": 15},
+            "users": {"count": 1, "user": {"cid": "CID-NESTED", "hub_url": "adc://hub"}},
+        }
+    ]
+    res_nested = client._convert_results(
+        await client._inspect_ambiguous_season_folders(raw_nested, "Show", 11), "Show", 11, ()
+    )
+    assert len(res_nested) == 1
+    assert res_nested[0].source_path == "/Show/Temporada 11/1080p/"
+    assert "1080p" in res_nested[0].name
+
+    # Caso episodios combinados (10X17x18) + 1 extra sin numerar + especiales S00 en carpeta explícita
+    validated = client._validate_season_videos(
+        [
+            {"name": "Friends 10x01.mkv", "size": 500, "tth": "A"},
+            {"name": "Friends 10x02x03.mkv", "size": 500, "tth": "B"},
+            {"name": "Friends 10x04.mkv", "size": 500, "tth": "C"},
+            {"name": "Friends S00EP01 Especial.mkv", "size": 100, "tth": "D"},
+            {"name": "Friends - Extra Movie.mkv", "size": 400, "tth": "E"},
+        ],
+        season=10,
+        explicit_target=True,
+    )
+    assert validated is not None
+    assert len(validated[1]) == 3
+    await http.aclose()

@@ -16,9 +16,10 @@ from app.utils.text import (
     title_roots,
 )
 
-VIDEO_EXTENSIONS = (".mkv", ".avi", ".mp4", ".m4v", ".mov", ".wmv", ".mpg", ".mpeg")
+VIDEO_EXTENSIONS = (".mkv", ".avi", ".mp4", ".m4v", ".mov", ".wmv", ".mpg", ".mpeg", ".ts", ".webm")
 MIN_VIDEO_SIZE = 50 * 1024 * 1024
 MIN_MOVIE_DIRECTORY_SIZE = 300 * 1024 * 1024
+MIN_SEASON_DIRECTORY_SIZE = 200 * 1024 * 1024
 _YEAR_IN_QUERY_RE = re.compile(r"(?:\s|\()(\d{4})(?:\)|$)")
 _YEAR_TOKEN_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 _BRACKETED_YEAR_RE = re.compile(r"[\[(]((?:19|20)\d{2})[\])]")
@@ -30,6 +31,7 @@ _EXTRAS_RE = re.compile(
     r"|deleted[ ._-]+scenes|trailer|sample)\b",
     re.I,
 )
+_AUDIO_RELEASE_RE = re.compile(r"\b(?:ost|bso|soundtrack|flac|mp3|alac|wav|ape|lossless|320kbps)\b", re.I)
 _BLOCK_OPENERS = ("(", "[", "{")
 _TITLE_BOUNDARY_RE = re.compile(
     r"^(?:"
@@ -114,8 +116,10 @@ class SearchService:
             return []
         year_match = _YEAR_IN_QUERY_RE.search(query or "")
         query_year = year_match.group(1) if year_match else None
-        year = query_year or (metadata.year if media_type == "movie" else None)
-        tv_first_air_year = metadata.year if media_type == "tv" else None
+        # En series (p. ej. Sonarr enviando q="Shogun 2024" o "Infamy 2026"), el año de la
+        # consulta sirve para descartar remakes antiguos, no para exigir el año en cada episodio.
+        year = (query_year or metadata.year) if media_type == "movie" else None
+        tv_first_air_year = (metadata.year or query_year) if media_type == "tv" else None
         expected_ids = self._expected_external_ids(imdb_id, tmdb_id or metadata.tmdb_id, tvdb_id)
         variants = search_variants(titles, year if year and media_type == "movie" else None)
         if season is not None and episode is not None:
@@ -381,6 +385,18 @@ class SearchService:
                 and result.size < MIN_MOVIE_DIRECTORY_SIZE
             ):
                 rejected["size"] += 1
+                continue
+            if (
+                media_type == "tv"
+                and season is not None
+                and episode is None
+                and result.item_type in {"directory", "bundle"}
+                and result.size < MIN_SEASON_DIRECTORY_SIZE
+            ):
+                rejected["size"] += 1
+                continue
+            if result.item_type in {"directory", "bundle"} and _AUDIO_RELEASE_RE.search(result.name):
+                rejected["extras"] += 1
                 continue
             if season != 0 and _EXTRAS_RE.search(result.name):
                 rejected["extras"] += 1

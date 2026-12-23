@@ -18,7 +18,7 @@ def caps_xml(music_enabled: bool = False) -> str:
     ET.SubElement(root, "registration", available="no", open="no")
     searching = ET.SubElement(root, "searching")
     ET.SubElement(searching, "search", available="yes", supportedParams="q")
-    ET.SubElement(searching, "tv-search", available="yes", supportedParams="q,season,ep,imdbid,tvdbid")
+    ET.SubElement(searching, "tv-search", available="yes", supportedParams="q,season,ep,imdbid,tvdbid,tmdbid")
     ET.SubElement(searching, "movie-search", available="yes", supportedParams="q,imdbid,tmdbid")
     music = "yes" if music_enabled else "no"
     music_params = "q,artist,album" if music_enabled else "q"

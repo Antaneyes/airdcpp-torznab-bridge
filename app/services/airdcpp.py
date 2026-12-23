@@ -13,14 +13,32 @@ import httpx
 
 from app.config import Settings
 from app.models import SearchResult
-from app.utils.text import SEASON_RE, detect_languages, episode_marker, normalize_text, season_pattern
+from app.utils.text import (
+    MULTI_SEASON_RE,
+    SEASON_RE,
+    detect_languages,
+    episode_markers,
+    is_multi_season_name,
+    normalize_text,
+    season_pattern,
+)
 
 logger = logging.getLogger(__name__)
-_VIDEO_EXTENSIONS = (".mkv", ".avi", ".mp4", ".m4v", ".mov", ".wmv", ".mpg", ".mpeg")
+_VIDEO_EXTENSIONS = (".mkv", ".avi", ".mp4", ".m4v", ".mov", ".wmv", ".mpg", ".mpeg", ".ts", ".webm")
 _MIN_VIDEO_SIZE = 50 * 1024 * 1024
+_SUSPICIOUS_EXPLICIT_SEASON_FILES = 25
+_SUSPICIOUS_EXPLICIT_SEASON_BYTES = 80 * 1024**3
 _MAX_QUEUE_WAIT_SECONDS = 30.0
 _SEP_RE = re.compile(r"[ ._-]+")
 _INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_LEADING_EP_NUM_RE = re.compile(r"^\s*0*(\d{1,3})\s*[-._ )]")
+_AUDIO_ONLY_FOLDER_RE = re.compile(r"\b(?:ost|bso|soundtrack|flac|mp3|alac|wav|ape|lossless|320kbps)\b", re.I)
+_MULTI_SEASON_STRIP_RE = re.compile(
+    r"\s*(?:\[[^\]]*(?:temp\.?\s*\d|las\s+\d+\s*temp|serie\s+completa|temp\.?\s*completas)[^\]]*\]|"
+    + MULTI_SEASON_RE.pattern
+    + r")",
+    re.I,
+)
 _NON_TV_PATH_SEGMENTS = frozenset(
     {
         "juegos",
@@ -388,6 +406,8 @@ class AirDCClient:
         verified_folders = self._verified_season_folders(raw, season) if season is not None else {}
         explicit_seasons = 0
         for item in raw:
+            if item.get("_suppressed"):
+                continue
             name = str(item.get("name", ""))
             raw_type = item.get("type", "file")
             item_type = str(raw_type.get("id", "file") if isinstance(raw_type, dict) else raw_type)
@@ -399,13 +419,18 @@ class AirDCClient:
             if season_re:
                 if item_type not in {"directory", "bundle"}:
                     continue
-                matches_season = bool(season_re.search(normalized_name))
-                if not item.get("_verified_display") and not matches_season:
-                    display_name = verified_folders.get(str(item.get("id")), "")
-                    if not display_name:
+                if not item.get("_verified_display"):
+                    if _AUDIO_ONLY_FOLDER_RE.search(name):
                         continue
-                elif matches_season:
-                    explicit_seasons += 1
+                    if is_multi_season_name(name):
+                        continue
+                    matches_season = bool(season_re.search(normalized_name))
+                    if not matches_season:
+                        display_name = verified_folders.get(str(item.get("id")), "")
+                        if not display_name:
+                            continue
+                    else:
+                        explicit_seasons += 1
             if not season_re and extensions and item_type == "file" and not name.lower().endswith(extensions):
                 continue
             tth = item.get("tth")
@@ -469,20 +494,20 @@ class AirDCClient:
     @staticmethod
     def _verified_season_folders(raw: list[dict], season: int) -> dict[str, str]:
         """Valida carpetas genericas usando los videos descendientes de la misma respuesta."""
-        videos_by_cid: dict[str, list[tuple[dict, str, tuple[int, int]]]] = {}
+        videos_by_cid: dict[str, list[tuple[dict, str, list[tuple[int, int]]]]] = {}
         for child in raw:
             raw_type = child.get("type", "file")
             item_type = str(raw_type.get("id", "file") if isinstance(raw_type, dict) else raw_type)
             name = str(child.get("name") or "")
             if item_type != "file" or not name.lower().endswith(_VIDEO_EXTENSIONS):
                 continue
-            marker = episode_marker(name)
-            if marker is None:
+            markers = episode_markers(name)
+            if not markers:
                 continue
             user = child.get("users", {}).get("user", {}) if isinstance(child.get("users"), dict) else {}
             cid = str(user.get("cid") or "")
             if cid:
-                videos_by_cid.setdefault(cid, []).append((child, str(child.get("path") or "").casefold(), marker))
+                videos_by_cid.setdefault(cid, []).append((child, str(child.get("path") or "").casefold(), markers))
 
         season_re = season_pattern(season)
         verified: dict[str, str] = {}
@@ -492,7 +517,9 @@ class AirDCClient:
             if item_type not in {"directory", "bundle"}:
                 continue
             folder_name = str(folder.get("name") or "")
-            if not folder_name or season_re.search(normalize_text(folder_name)):
+            if not folder_name or (
+                season_re.search(normalize_text(folder_name)) and not is_multi_season_name(folder_name)
+            ):
                 continue
             user = folder.get("users", {}).get("user", {}) if isinstance(folder.get("users"), dict) else {}
             cid = str(user.get("cid") or "")
@@ -500,13 +527,13 @@ class AirDCClient:
             if not cid or not prefix:
                 continue
             descendants = [
-                (child, marker)
-                for child, path, marker in videos_by_cid.get(cid, ())
+                (child, markers)
+                for child, path, markers in videos_by_cid.get(cid, ())
                 if path.startswith(prefix)
             ]
-            if not descendants or any(marker[0] != season for _, marker in descendants):
+            if not descendants or any(any(m[0] != season for m in markers) for _, markers in descendants):
                 continue
-            episodes = sorted({marker[1] for _, marker in descendants if marker[1] != 0})
+            episodes = sorted({m[1] for _, markers in descendants for m in markers if m[1] != 0})
             if len(episodes) < 2 or episodes != list(range(1, episodes[-1] + 1)):
                 continue
             declared_files = int(raw_type.get("files", 0) or 0) if isinstance(raw_type, dict) else 0
@@ -632,6 +659,24 @@ class AirDCClient:
         segments = [normalize_text(seg) for seg in path.replace("\\", "/").split("/") if seg]
         return any(seg in _NON_TV_PATH_SEGMENTS for seg in segments[:-1])
 
+    @staticmethod
+    def _is_suspicious_explicit_season(item: dict) -> bool:
+        """Detecta carpetas nombradas como temporada única que podrían ocultar otras temporadas."""
+        raw_type = item.get("type", {})
+        if not isinstance(raw_type, dict):
+            return False
+        files = int(raw_type.get("files", 0) or 0)
+        dirs = int(raw_type.get("directories", 0) or 0)
+        size = int(float(item.get("size", 0) or 0))
+        return dirs >= 1 or files >= _SUSPICIOUS_EXPLICIT_SEASON_FILES or size >= _SUSPICIOUS_EXPLICIT_SEASON_BYTES
+
+    @staticmethod
+    def _clean_synthetic_season_base(folder_name: str, fallback_query: str) -> str:
+        """Limpia rangos multitemporada ('[Las 5 Temp.]', 'S01-S09') antes de añadir Sxx."""
+        cleaned = _MULTI_SEASON_STRIP_RE.sub("", folder_name).strip(" -._")
+        cleaned = " ".join(cleaned.split())
+        return cleaned or folder_name or fallback_query
+
     async def _inspect_ambiguous_season_folders(
         self,
         raw: list[dict],
@@ -640,20 +685,18 @@ class AirDCClient:
         inspected_folders: set[tuple[str, str]] | None = None,
         folder_filter: Callable[[dict], bool] | None = None,
     ) -> list[dict]:
-        """Inspecciona listas parciales solo cuando la respuesta no demuestra el contenido."""
+        """Inspecciona listas parciales para carpetas genéricas, multitemporada y sospechosas."""
         already_verified = self._verified_season_folders(raw, season)
         seen_folders = inspected_folders if inspected_folders is not None else set()
-        eligible: list[dict] = []
+        eligible: list[tuple[dict, bool]] = []
         for item in raw:
             raw_type = item.get("type", {})
             if not isinstance(raw_type, dict) or raw_type.get("id") != "directory":
                 continue
             name = str(item.get("name") or "")
-            if str(item.get("id")) in already_verified or season_pattern(season).search(name):
+            if str(item.get("id")) in already_verified:
                 continue
-            # Si la carpeta declara explícitamente OTRA temporada (p. ej. S03 buscando S01),
-            # no merece abrir su lista remota.
-            if SEASON_RE.search(name):
+            if _AUDIO_ONLY_FOLDER_RE.search(name):
                 continue
             if season != 0 and _EXTRAS_NAME_RE.search(name):
                 continue
@@ -666,20 +709,34 @@ class AirDCClient:
                 continue
             if folder_filter is not None and not folder_filter(item):
                 continue
-            eligible.append(item)
 
-        # Priorizar carpetas multitemporada (con subcarpetas) y mayor tamaño para aprovechar
-        # al máximo el límite season_inspect_max.
+            multi_season = is_multi_season_name(name)
+            matches_requested = bool(season_pattern(season).search(name)) and not multi_season
+            if matches_requested:
+                # Las carpetas que dicen ser la temporada pedida pero tienen subcarpetas,
+                # muchos archivos o un tamaño enorme se verifican para evitar mezclas (p. ej. T6 con S06+S07).
+                if not self._is_suspicious_explicit_season(item):
+                    continue
+                eligible.append((item, True))
+                continue
+            # Si declara explícitamente OTRA temporada única (p. ej. S03 buscando S01), la saltamos.
+            if not multi_season and SEASON_RE.search(name):
+                continue
+            eligible.append((item, False))
+
+        # Priorizar carpetas sospechosas (para sanearlas/reemplazarlas), luego multitemporada con
+        # subcarpetas y mayor tamaño para aprovechar al máximo season_inspect_max.
         eligible.sort(
-            key=lambda it: (
-                -int(int((it.get("type") or {}).get("directories", 0) or 0) > 0),
-                -int(float(it.get("size", 0) or 0)),
+            key=lambda pair: (
+                -int(pair[1]),
+                -int(int((pair[0].get("type") or {}).get("directories", 0) or 0) > 0),
+                -int(float(pair[0].get("size", 0) or 0)),
             )
         )
 
-        candidates: list[dict] = []
+        candidates: list[tuple[dict, bool]] = []
         candidate_cids: set[str] = set()
-        for item in eligible:
+        for item, is_explicit in eligible:
             users = item.get("users")
             user = users.get("user", {}) if isinstance(users, dict) else {}
             cid = str(user.get("cid") or "")
@@ -688,38 +745,130 @@ class AirDCClient:
                 continue
             seen_folders.add((cid, folder_path))
             candidate_cids.add(cid)
-            candidates.append(item)
+            candidates.append((item, is_explicit))
             if len(candidates) >= self.settings.season_inspect_max:
                 break
 
         semaphore = asyncio.Semaphore(self.settings.season_inspect_concurrency)
         open_cids = await self.open_filelist_ids() if candidates else None
 
-        async def inspect(item: dict) -> dict | None:
+        async def inspect(item: dict, is_explicit: bool) -> tuple[dict, bool, str, dict | None]:
             async with semaphore:
-                return await self._inspect_partial_filelist(item, query, season, open_cids)
+                status, result = await self._inspect_partial_filelist_detailed(item, query, season, open_cids)
+                return item, is_explicit, status, result
 
-        enriched = list(raw)
-        inspected_results = await asyncio.gather(*(inspect(item) for item in candidates))
-        enriched.extend(result for result in inspected_results if result)
+        inspected_outcomes = await asyncio.gather(*(inspect(item, is_exp) for item, is_exp in candidates))
+        suppressed_ids: set[int] = set()
+        additions: list[dict] = []
+        for orig_item, is_explicit, status, result in inspected_outcomes:
+            if result is not None:
+                additions.append(result)
+                if is_explicit:
+                    suppressed_ids.add(id(orig_item))
+            elif is_explicit and status == "invalid":
+                # Confirmado al abrir la lista que la carpeta miente sobre la temporada (p. ej. 291 eps sin S02).
+                suppressed_ids.add(id(orig_item))
+
+        enriched = [{**item, "_suppressed": True} if id(item) in suppressed_ids else item for item in raw]
+        enriched.extend(additions)
         logger.info(
-            "Inspeccion profunda S%02d: candidatos=%d verificados=%d",
+            "Inspeccion profunda S%02d: candidatos=%d verificados=%d suprimidos=%d",
             season,
             len(candidates),
-            sum(result is not None for result in inspected_results),
+            len(additions),
+            len(suppressed_ids),
         )
         return enriched
 
     async def _inspect_partial_filelist(
         self, folder: dict, query: str, season: int, open_cids: set[str] | None = None
     ) -> dict | None:
+        _, result = await self._inspect_partial_filelist_detailed(folder, query, season, open_cids)
+        return result
+
+    @staticmethod
+    def _validate_season_videos(
+        all_videos: list[dict], season: int, explicit_target: bool
+    ) -> tuple[list[dict], list[dict], bool] | None:
+        """Valida vídeos de una carpeta y devuelve (seleccionados, regulares, requiere_seleccion)."""
+        if not all_videos:
+            return None
+        matching_regular: list[tuple[dict, list[int]]] = []
+        matching_specials: list[dict] = []
+        other_season_videos: list[dict] = []
+        unmarked_videos: list[dict] = []
+
+        for value in all_videos:
+            name = str(value.get("name") or "")
+            markers = episode_markers(name)
+            if not markers:
+                unmarked_videos.append(value)
+                continue
+            target_eps = [ep for s, ep in markers if s == season and ep != 0]
+            has_other_season = any(s != season and s != 0 for s, _ in markers)
+            has_special = any((s == season and ep == 0) or s == 0 for s, ep in markers)
+            if target_eps and not has_other_season:
+                matching_regular.append((value, target_eps))
+            elif has_other_season:
+                other_season_videos.append(value)
+            elif has_special:
+                matching_specials.append(value)
+            else:
+                unmarked_videos.append(value)
+
+        if matching_regular:
+            if explicit_target and other_season_videos:
+                # Subcarpeta de temporada mezclada con otra temporada: usar selección de ficheros.
+                pass
+            elif explicit_target and unmarked_videos:
+                # Permitir 1-2 extras/películas sin numerar dentro de una carpeta dedicada (p. ej. Evasion Final).
+                if len(unmarked_videos) > 2 or len(unmarked_videos) * 5 > len(all_videos):
+                    return None
+            elif not explicit_target and not other_season_videos and unmarked_videos:
+                # En raíz de temporada única sin otras temporadas: solo tolerar 1-2 extras sueltos si hay muchos eps.
+                if len(unmarked_videos) > 2 or len(unmarked_videos) * 5 > len(all_videos):
+                    return None
+
+            covered: list[int] = []
+            for _, eps in matching_regular:
+                covered.extend(eps)
+            unique_eps = sorted(set(covered))
+            if (
+                len(unique_eps) < 2
+                or len(unique_eps) != len(covered)
+                or unique_eps != list(range(1, unique_eps[-1] + 1))
+            ):
+                return None
+            regular_files = [value for value, _ in matching_regular]
+            selected_videos = regular_files + matching_specials
+            needs_selection = bool(other_season_videos) or (not explicit_target and bool(unmarked_videos))
+            return selected_videos, regular_files, needs_selection
+
+        # Caso 2: dentro de una subcarpeta explícita ("Temporada 1") cuyos ficheros solo llevan
+        # número de episodio ("01 - Érase una mudanza.mkv", "18 - Érase una derrama.avi").
+        if explicit_target and not other_season_videos and len(all_videos) >= 2:
+            numbered: list[tuple[int, dict]] = []
+            for value in all_videos:
+                match = _LEADING_EP_NUM_RE.match(str(value.get("name") or ""))
+                if match:
+                    numbered.append((int(match.group(1)), value))
+            if len(numbered) >= 2 and len(numbered) * 10 >= len(all_videos) * 9 and len(numbered) <= 60:
+                nums = sorted(num for num, _ in numbered)
+                if len(set(nums)) == len(nums) and nums == list(range(nums[0], nums[-1] + 1)):
+                    files = [value for _, value in numbered]
+                    return files, files, False
+        return None
+
+    async def _inspect_partial_filelist_detailed(
+        self, folder: dict, query: str, season: int, open_cids: set[str] | None = None
+    ) -> tuple[str, dict | None]:
         users = folder.get("users")
         user = users.get("user", {}) if isinstance(users, dict) else {}
         cid = str(user.get("cid") or "")
         hub_url = str(user.get("hub_url") or "")
         root_path = str(folder.get("path") or "")
         if not cid or not hub_url or not root_path:
-            return None
+            return "unavailable", None
 
         try:
             async with self._filelist_session(cid, hub_url, root_path, open_cids) as (
@@ -728,70 +877,113 @@ class AirDCClient:
                 original_path,
             ):
                 if not ready:
-                    return None
+                    return "unavailable", None
                 items = await self._filelist_items(cid, root_path)
 
-                # Si existe una subcarpeta de temporada, se descarga esa ruta y no
+                def _non_junk_subdirs(listing: list[dict]) -> list[dict]:
+                    out = []
+                    for candidate in listing:
+                        raw_type = candidate.get("type", {})
+                        if not isinstance(raw_type, dict) or raw_type.get("id") != "directory":
+                            continue
+                        cname = str(candidate.get("name") or "")
+                        if cname.lower() == "@eadir" or (season != 0 and _EXTRAS_NAME_RE.search(cname)):
+                            continue
+                        out.append(candidate)
+                    return out
+
+                # Si existe una subcarpeta de temporada (no Extras), se descarga esa ruta y no
                 # la raiz completa (que podria contener otras temporadas).
                 target = None
-                for candidate in items:
-                    raw_type = candidate.get("type", {})
-                    if (
-                        isinstance(raw_type, dict)
-                        and raw_type.get("id") == "directory"
-                        and season_pattern(season).search(str(candidate.get("name") or ""))
-                    ):
+                for candidate in _non_junk_subdirs(items):
+                    cname = str(candidate.get("name") or "")
+                    if season_pattern(season).search(cname) and not is_multi_season_name(cname):
                         target = candidate
                         break
+
                 target_path = str((target or folder).get("path") or root_path)
+                fallback_names: list[str] = []
                 if target:
+                    fallback_names.append(str(target.get("name") or ""))
                     await self._change_filelist_directory(cid, target_path)
                     restore_needed[0] = restore_needed[0] or bool(original_path and original_path != target_path)
                     items = await self._filelist_items(cid, target_path)
 
-                all_videos = [
-                    value
-                    for value in items
-                    if str(value.get("type", {}).get("id", "")) == "file"
-                    and str(value.get("name") or "").lower().endswith(_VIDEO_EXTENSIONS)
-                ]
-                marked = [(value, episode_marker(str(value.get("name") or ""))) for value in all_videos]
-                mixed_root = False
-                if not target:
-                    mixed_root = any(marker is not None and marker[0] != season for _, marker in marked)
-                    marked = [(value, marker) for value, marker in marked if marker is not None and marker[0] == season]
-                if any(marker is None or marker[0] != season for _, marker in marked):
-                    return None
-                regular_marked = [(value, marker) for value, marker in marked if marker is not None and marker[1] != 0]
-                episodes = sorted({marker[1] for _, marker in regular_marked if marker is not None})
-                if (
-                    len(regular_marked) < 2
-                    or len(episodes) != len(regular_marked)
-                    or episodes != list(range(1, episodes[-1] + 1))
-                ):
-                    return None
-                videos = [value for value, _ in marked]
+                def _video_files(listing: list[dict]) -> list[dict]:
+                    return [
+                        value
+                        for value in listing
+                        if str(value.get("type", {}).get("id", "")) == "file"
+                        and str(value.get("name") or "").lower().endswith(_VIDEO_EXTENSIONS)
+                    ]
+
+                all_videos = _video_files(items)
+                # Descenso de 1 nivel extra si la subcarpeta de temporada solo contiene una
+                # carpeta de calidad ("Temporada 11/1080p/").
+                if target and not all_videos:
+                    nested_dirs = _non_junk_subdirs(items)
+                    if len(nested_dirs) == 1 and nested_dirs[0].get("path"):
+                        target = nested_dirs[0]
+                        target_path = str(target["path"])
+                        fallback_names.append(str(target.get("name") or ""))
+                        await self._change_filelist_directory(cid, target_path)
+                        restore_needed[0] = restore_needed[0] or bool(original_path and original_path != target_path)
+                        items = await self._filelist_items(cid, target_path)
+                        all_videos = _video_files(items)
+
+                validated = self._validate_season_videos(all_videos, season, explicit_target=target is not None)
+                if validated is None:
+                    return "invalid", None
+                videos, regular_videos, needs_selection = validated
+
+                # Si estamos en la raíz (sin subcarpeta target) y existen subcarpetas dentro
+                # (p. ej. "La que se avecina T11" con subcarpeta "Temporada 12", o "Extras"/"@eaDir"),
+                # descargamos selectivamente solo los vídeos de la temporada pedida.
+                has_subdirs = any(
+                    isinstance(v.get("type"), dict) and v.get("type", {}).get("id") == "directory"
+                    for v in items
+                )
+                use_selected = needs_selection or (target is None and has_subdirs)
                 selected_files: list[dict[str, str | int]] = []
-                if mixed_root:
+                if use_selected:
                     for value in videos:
                         tth = str(value.get("tth") or "")
                         size = int(float(value.get("size", 0) or 0))
                         name = str(value.get("name") or "")
                         if not tth or not name or size <= 0:
-                            return None
+                            if needs_selection:
+                                return "invalid", None
+                            # Si solo era por subcarpetas sin mezcla de temporadas y falta TTH,
+                            # degradamos a descarga de carpeta normal.
+                            selected_files = []
+                            use_selected = False
+                            break
                         selected_files.append({"name": name, "size": size, "tth": tth})
+
                 selected = target or folder
-                fallback_name = str(target.get("name") or "") if target else ""
                 folder_fallback = str(folder.get("name") or "")
+                primary_fallback = " ".join(fb for fb in fallback_names if fb)
                 suffix = self._common_technical_suffix(
-                    [str(value.get("name") or "") for value, _ in regular_marked],
-                    fallback_name,
+                    [str(value.get("name") or "") for value in regular_videos],
+                    primary_fallback,
                     folder_fallback,
                 )
-                display = f"{folder.get('name') or query} S{season:02d}" + (f" {suffix}" if suffix else "")
-                return {
+                base_name = self._clean_synthetic_season_base(str(folder.get("name") or ""), query)
+                # Evitar repetir S06 ni duplicar etiquetas si la carpeta raíz ya declara temporada y resolución.
+                if season_pattern(season).search(base_name) and not is_multi_season_name(base_name):
+                    has_res = bool(_TECH_SUFFIX_EXTRACTORS[0][1].search(base_name))
+                    extra = f" {suffix}" if suffix and not has_res else ""
+                    display = f"{base_name}{extra}"
+                else:
+                    display = f"{base_name} S{season:02d}" + (f" {suffix}" if suffix else "")
+                item_id = (
+                    f"filelist:{cid}:{target_path}:s{season:02d}"
+                    if use_selected
+                    else f"filelist:{cid}:{target_path}"
+                )
+                return "verified", {
                     **selected,
-                    "id": f"filelist:{cid}:{target_path}",
+                    "id": item_id,
                     "name": str(selected.get("name") or folder.get("name") or query),
                     "path": target_path,
                     "users": folder.get("users"),
@@ -800,12 +992,12 @@ class AirDCClient:
                     "_verified_display": display,
                     "size": sum(int(float(value.get("size", 0) or 0)) for value in videos),
                     "type": {"id": "bundle", "files": len(videos)},
-                    "_download_via_filelist": not mixed_root,
+                    "_download_via_filelist": not use_selected,
                     "_selected_files": selected_files,
                 }
         except (AirDCError, httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
             logger.info("No se pudo inspeccionar la carpeta %r: %s", folder.get("name"), exc)
-            return None
+            return "unavailable", None
 
     async def _wait_filelist(self, cid: str, expected_path: str | None = None) -> bool:
         deadline = time.monotonic() + self.settings.season_inspect_timeout

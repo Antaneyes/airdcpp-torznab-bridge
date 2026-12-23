@@ -6,13 +6,29 @@ SEASON_RE = re.compile(
     r"\b(?:(?:S|T|Temporada|Season|Staffel|Temp|Part|Pt)\s*[._-]?\s*0?\d{1,2}|0?\d{1,2}\s*[ªºa]?\s*(?:Temporada|Temp))\b",
     re.I,
 )
+MULTI_SEASON_RE = re.compile(
+    r"(?:"
+    r"\b(?:s|t)\s*0?\d{1,2}\s*[-–—a]\s*(?:s|t)?\s*0?\d{1,2}\b"
+    r"|\b(?:temporadas?|seasons?|temp\.?)\s*0?\d{1,2}\s*(?:[-–—]|a|al|to)\s*0?\d{1,2}\b"
+    r"|\b(?:las|los|all)\s+\d{1,2}\s*(?:temporadas?|temp\.?|seasons?)\b"
+    r"|\b\d{1,2}\s*(?:temporadas|seasons)\b"
+    r"|\b(?:temp\.?\s*completas|temporadas\s+completas|serie\s+completa|complete\s+series|full\s+series)\b"
+    r")",
+    re.I,
+)
 _NON_WORD_RE = re.compile(r"[\W_]+")
 _BRACKETS_RE = re.compile(r"\[[^]]*]|\([^)]*\)")
 _CLEAN_WORDS_RE = re.compile(r"[\W_]+", flags=re.UNICODE)
 _TITLE_SPLIT_RE = re.compile(r"\s*(?::|–|—)\s*|\s+-\s+")
 _YEAR_FULL_RE = re.compile(r"(?:19|20)\d{2}")
-_EPISODE_SE_RE = re.compile(r"\bs\s*0?(\d{1,2})\s*e\s*0?(\d{1,3})\b", re.I)
-_EPISODE_X_RE = re.compile(r"\b0?(\d{1,2})\s*x\s*0?(\d{1,3})\b", re.I)
+_EPISODE_SE_MULTI_RE = re.compile(
+    r"\bs\s*0?(\d{1,2})\s*(?:ep?|e)\s*0?(\d{1,3})(?:\s*[-–—]?\s*(?:ep?|e)\s*0?(\d{1,3})|\s*-\s*0?(\d{1,3}))?\b",
+    re.I,
+)
+_EPISODE_X_MULTI_RE = re.compile(
+    r"\b0?(\d{1,2})\s*x\s*0?(\d{1,3})(?:\s*(?:x|-)\s*(?:0?\1\s*x\s*)?0?(\d{1,3}))?\b",
+    re.I,
+)
 
 _COMPACT_LANG_PAIR_RE = re.compile(r"\b(?:castellanoingles|espanolingles)\b")
 _TECHNICAL_AUDIO_RE = re.compile(
@@ -104,11 +120,17 @@ def search_variants(titles: list[str], year: str | None = None) -> list[str]:
         candidates = [title if year in normalize_text(title).split() else f"{title} {year}" for title in base]
         candidates.extend(base)
     else:
-        # Sin año (series), priorizamos los títulos completos antes que raíces cortas de una palabra
-        # para no inundar la búsqueda con carpetas no relacionadas.
+        # Sin año (series), quitamos un año de desambiguación al final ("Shogun 2024" -> "Shogun")
+        # y priorizamos títulos completos frente a raíces de una sola palabra.
+        tv_titles: list[str] = []
+        for title in full_titles:
+            words = title.split()
+            if len(words) >= 2 and _YEAR_FULL_RE.fullmatch(words[-1]) and 1900 <= int(words[-1]) <= 2035:
+                tv_titles.append(" ".join(words[:-1]))
+            tv_titles.append(title)
         multi_roots = [r for r in roots if len(r.split()) >= 2]
         short_roots = [r for r in roots if len(r.split()) < 2]
-        candidates = full_titles + multi_roots + short_roots
+        candidates = tv_titles + multi_roots + short_roots
     semantic_variants: list[str] = []
     seen_semantic: set[str] = set()
     for candidate in candidates:
@@ -141,13 +163,45 @@ def season_pattern(season: int) -> re.Pattern[str]:
     )
 
 
+def is_multi_season_name(value: str) -> bool:
+    """Detecta carpetas de rango o serie completa ('S01-S09', 'Temp. 1 a 3', 'Las 5 Temp.')."""
+    return bool(MULTI_SEASON_RE.search(strip_diacritics(value or "")))
+
+
+def episode_markers(value: str) -> list[tuple[int, int]]:
+    """Devuelve todos los pares (temporada, episodio) cubiertos por un nombre de fichero.
+
+    Soporta S01E01, S01EP01, 1x01 y episodios combinados como S01E01E02, S01E01-E02,
+    S01E01-02, 10X17x18 o 1x01-02.
+    """
+    normalized = normalize_text(value)
+    match = _EPISODE_SE_MULTI_RE.search(normalized)
+    if match:
+        season = int(match.group(1))
+        first = int(match.group(2))
+        end_raw = match.group(3) or match.group(4)
+        if end_raw is not None:
+            end = int(end_raw)
+            if first < end <= first + 4:
+                return [(season, ep) for ep in range(first, end + 1)]
+        return [(season, first)]
+    match = _EPISODE_X_MULTI_RE.search(normalized)
+    if match:
+        season = int(match.group(1))
+        first = int(match.group(2))
+        end_raw = match.group(3)
+        if end_raw is not None:
+            end = int(end_raw)
+            if first < end <= first + 4:
+                return [(season, ep) for ep in range(first, end + 1)]
+        return [(season, first)]
+    return []
+
+
 def episode_marker(value: str) -> tuple[int, int] | None:
     """Devuelve temporada/episodio para los formatos habituales de scene y carpetas."""
-    normalized = normalize_text(value)
-    match = _EPISODE_SE_RE.search(normalized) or _EPISODE_X_RE.search(normalized)
-    if not match:
-        return None
-    return int(match.group(1)), int(match.group(2))
+    markers = episode_markers(value)
+    return markers[0] if markers else None
 
 
 def detect_languages(value: str) -> list[str]:

@@ -80,14 +80,14 @@ class MetadataClient:
         had_error = False
         if self.tmdb_api_key and (imdb_id or tvdb_id):
             (tmdb, tmdb_failed), (tvmaze_titles, tvmaze_year, tvmaze_failed) = await asyncio.gather(
-                self._tmdb_details(query, imdb_id, tmdb_id, media_type),
+                self._tmdb_details(query, imdb_id, tmdb_id, media_type, tvdb_id),
                 self._tvmaze_titles(imdb_id, tvdb_id),
             )
             had_error = tmdb_failed or tvmaze_failed
             found.extend(tmdb.titles)
             found.extend(tvmaze_titles)
         elif self.tmdb_api_key:
-            tmdb, tmdb_failed = await self._tmdb_details(query, imdb_id, tmdb_id, media_type)
+            tmdb, tmdb_failed = await self._tmdb_details(query, imdb_id, tmdb_id, media_type, tvdb_id)
             had_error = tmdb_failed
             found.extend(tmdb.titles)
         elif imdb_id or tvdb_id:
@@ -123,11 +123,12 @@ class MetadataClient:
         imdb_id: str | None,
         tmdb_id: str | None,
         media_type: str | None,
+        tvdb_id: str | None = None,
     ) -> tuple[MediaMetadata, bool]:
         try:
             kind = "tv" if media_type == "tv" else "movie"
             item_id = tmdb_id
-            if imdb_id:
+            if not item_id and imdb_id:
                 response = await self.client.get(
                     f"https://api.themoviedb.org/3/find/{imdb_id}",
                     params={"api_key": self.tmdb_api_key, "external_source": "imdb_id", "language": "es-ES"},
@@ -136,10 +137,20 @@ class MetadataClient:
                 payload = response.json()
                 matches = payload.get("tv_results") if media_type == "tv" else payload.get("movie_results")
                 matches = matches or payload.get("movie_results") or payload.get("tv_results") or []
-                if not matches:
-                    return MediaMetadata(), False
-                item_id = str(matches[0]["id"])
-                kind = "tv" if payload.get("tv_results") and matches is payload.get("tv_results") else "movie"
+                if matches:
+                    item_id = str(matches[0]["id"])
+                    kind = "tv" if payload.get("tv_results") and matches is payload.get("tv_results") else "movie"
+            if not item_id and tvdb_id:
+                response = await self.client.get(
+                    f"https://api.themoviedb.org/3/find/{tvdb_id}",
+                    params={"api_key": self.tmdb_api_key, "external_source": "tvdb_id", "language": "es-ES"},
+                )
+                response.raise_for_status()
+                payload = response.json()
+                matches = payload.get("tv_results") or []
+                if matches:
+                    item_id = str(matches[0]["id"])
+                    kind = "tv"
             if not item_id and query:
                 year_match = _YEAR_IN_QUERY_RE.search(query)
                 search_query = _TRAILING_YEAR_RE.sub("", query).strip()
@@ -190,14 +201,23 @@ class MetadataClient:
 
     async def _tvmaze_titles(self, imdb_id: str | None, tvdb_id: str | None) -> tuple[list[str], str | None, bool]:
         try:
-            params = {"imdb" if imdb_id else "thetvdb": imdb_id or tvdb_id}
-            response = await self.client.get(
-                "https://api.tvmaze.com/lookup/shows", params=params, follow_redirects=True
-            )
-            if response.status_code == 404:
+            lookups: list[dict[str, str]] = []
+            if imdb_id:
+                lookups.append({"imdb": imdb_id})
+            if tvdb_id:
+                lookups.append({"thetvdb": tvdb_id})
+            show = None
+            for params in lookups:
+                response = await self.client.get(
+                    "https://api.tvmaze.com/lookup/shows", params=params, follow_redirects=True
+                )
+                if response.status_code == 404:
+                    continue
+                response.raise_for_status()
+                show = response.json()
+                break
+            if not show:
                 return [], None, False
-            response.raise_for_status()
-            show = response.json()
             titles = [show.get("name")]
             premiered = str(show.get("premiered") or "")
             year = premiered[:4] if len(premiered) >= 4 and premiered[:4].isdigit() else None

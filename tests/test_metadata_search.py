@@ -511,3 +511,85 @@ def test_real_hub_edge_cases_prefixes_sequels_years_ids_and_languages():
         ),
     ]
     assert [r.release_id for r in SearchService._deduplicate_file_directories(dedup)] == ["f"]
+
+    # 7. Carpetas de banda sonora (OST/FLAC) descartadas en búsquedas de temporada TV.
+    ost = [
+        SearchResult(
+            release_id="ost1",
+            name="Game of Thrones  Season 1  (2011) OST",
+            size=80 * 1024 * 1024,
+            item_type="directory",
+        ),
+        SearchResult(
+            release_id="ost2",
+            name="Game of Thrones - Season 1 soundtrack [FLAC]",
+            size=310 * 1024 * 1024,
+            item_type="directory",
+        ),
+    ]
+    assert SearchService._filter_and_rank(ost, ["Game of Thrones"], None, 1, None, "tv") == []
+
+
+async def test_metadata_resolves_tvdb_via_tmdb_and_falls_back_in_tvmaze():
+    def handler(request: httpx.Request):
+        if request.url.path == "/3/find/tt0214341":
+            return httpx.Response(200, json={"movie_results": [], "tv_results": []})
+        if request.url.path == "/3/find/81472":
+            assert request.url.params["external_source"] == "tvdb_id"
+            return httpx.Response(200, json={"tv_results": [{"id": 12971}]})
+        if request.url.path == "/3/tv/12971":
+            return httpx.Response(
+                200,
+                json={
+                    "name": "Dragon Ball Z",
+                    "original_name": "ドラゴンボールZ",
+                    "original_language": "ja",
+                    "first_air_date": "1989-04-26",
+                    "alternative_titles": {"results": []},
+                },
+            )
+        if request.url.path == "/lookup/shows":
+            if request.url.params.get("imdb") == "tt0214341":
+                return httpx.Response(404)
+            if request.url.params.get("thetvdb") == "81472":
+                return httpx.Response(200, json={"id": 210, "name": "Dragon Ball Z", "premiered": "1989-04-26"})
+        if request.url.path == "/shows/210/akas":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = MetadataClient(http, "key")
+    md = await client.details(None, imdb_id="tt0214341", tvdb_id="81472", media_type="tv")
+    assert "Dragon Ball Z" in md.titles
+    assert md.year == "1989"
+    assert md.tmdb_id == "12971"
+    await http.aclose()
+
+
+async def test_tv_query_with_year_does_not_require_year_in_release_name():
+    gib = 1024**3
+
+    class Metadata:
+        async def details(self, *args):
+            return MediaMetadata(["Shōgun", "Shogun 2024"], "Shōgun", "Shōgun", "en", "2024", "126308")
+
+    class AirDC:
+        async def search(self, variants, season, extensions, folder_filter=None):
+            return [
+                SearchResult(release_id="new", name="Shogun.S01.2160p.WEB-DL", size=60 * gib, item_type="directory"),
+                SearchResult(release_id="old", name="Shogun (1980) S01", size=5 * gib, item_type="bundle"),
+            ]
+
+    class Repository:
+        async def save_releases(self, results):
+            pass
+
+    service = SearchService(
+        cast(Any, AirDC()),
+        cast(Any, Metadata()),
+        cast(Any, Repository()),
+        AsyncTTLCache(60, 1, 10),
+        Settings(testing=True),
+    )
+    results = await service.search("Shogun 2024", "5000", None, None, None, 1, None)
+    assert [r.release_id for r in results] == ["new"]
