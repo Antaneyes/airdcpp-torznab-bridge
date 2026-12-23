@@ -107,6 +107,10 @@ class SearchService:
             variants = [f"{variant} S{season:02d}E{episode:02d}" for variant in variants] + [
                 f"{variant} {season}x{episode:02d}" for variant in variants
             ]
+        if media_type == "movie" and metadata.year and not year:
+            # «2012» a secas devuelve todo lo de ese año: se busca antes con el de estreno («2012 2009»).
+            only_years = [v for v in variants if _is_year(v.split())]
+            variants = [f"{v} {metadata.year}" for v in only_years] + variants
         selected_variants = variants[: self.settings.search_max_variants]
         phrases = _title_phrases(titles)
         expected = _expected_ids(imdb_id, tmdb_id, tvdb_id)
@@ -208,11 +212,13 @@ class SearchService:
             conflict = _identity_conflict(result, phrases, titles, media_type, metadata, expected, season, episode)
             if conflict:
                 rejected[conflict] += 1
+                shared = datetime.fromtimestamp(result.published_at, UTC).date() if result.published_at else "sin fecha"
+                logger.info("Descartado motivo=%s compartido=%s nombre=%r", conflict, shared, result.name)
                 continue
             if media_type != "tv":
                 kept.append(result)
                 continue
-            span, following = _title_span(result.name, phrases)
+            span, following, _ = _title_span(result.name, phrases)
             display = _with_display_title(result, metadata.canonical_title, metadata.year, span, following, season)
             renamed += display is not result
             kept.append(display)
@@ -249,8 +255,7 @@ class SearchService:
         episode: int | None,
         media_type: str = "movie",
     ) -> list[tuple[int, str, SearchResult]]:
-        full_aliases = [normalize_text(clean_search_pattern(title)) for title in titles]
-        full_aliases = [_YEAR_TOKEN_RE.sub("", alias).strip() for alias in full_aliases]
+        full_aliases = [_without_years(normalize_text(clean_search_pattern(title))) for title in titles]
         full_aliases = list(dict.fromkeys(alias for alias in full_aliases if alias))
         full_aliases_set = set(full_aliases)
         root_aliases = [normalize_text(root) for root in title_roots(titles)]
@@ -262,21 +267,23 @@ class SearchService:
             else ()
         )
         accepted: list[tuple[int, str, SearchResult]] = []
-        rejected = {"size": 0, "type": 0, "title": 0, "year": 0, "sequel": 0, "episode": 0}
+        discarded: dict[str, list[str]] = {
+            reason: [] for reason in ("size", "type", "title", "year", "sequel", "episode")
+        }
 
         for result in results:
             if result.item_type not in {"file", "directory", "bundle"}:
-                rejected["type"] += 1
+                discarded["type"].append(result.name)
                 continue
             if result.size < MIN_VIDEO_SIZE:
-                rejected["size"] += 1
+                discarded["size"].append(result.name)
                 continue
             if (
                 media_type == "movie"
                 and result.item_type in {"directory", "bundle"}
                 and result.size < MIN_MOVIE_DIRECTORY_SIZE
             ):
-                rejected["size"] += 1
+                discarded["size"].append(result.name)
                 continue
             ascii_lower = strip_diacritics(result.name).lower()
             spans = [(match.group(0), match.start(), match.end()) for match in _WORD_SPAN_RE.finditer(ascii_lower)]
@@ -288,8 +295,11 @@ class SearchService:
             has_full_match = False
             has_boundary_match = False
             incompatible_number = False
+            leading_tags = _LEADING_TAGS_RE.match(ascii_lower)
+            title_start = len(_WORD_SPAN_RE.findall(leading_tags.group(0))) if leading_tags else 0
             for phrase, is_full in phrases:
                 phrase_len = len(phrase)
+                only_year = _is_year(phrase)
                 limit = word_count - phrase_len + 1
                 if limit <= 0:
                     continue
@@ -297,6 +307,8 @@ class SearchService:
                 for index in range(limit):
                     if words[index] != first_word or words[index : index + phrase_len] != phrase:
                         continue
+                    if only_year and index not in {0, title_start}:
+                        continue  # «1917» tiene que abrir el nombre: en «El inmigrante (1917)» es el año.
                     if best_any_position is None or index < best_any_position:
                         best_any_position = index
                     next_index = index + phrase_len
@@ -324,18 +336,18 @@ class SearchService:
             # Los títulos deben aparecer como palabras completas, cerca del principio
             # y cerrados por un bloque (...)/[...], año, marcador de temporada o etiqueta técnica.
             if not has_boundary_match or best_position is None or best_position > 2:
-                rejected["title"] += 1
+                discarded["title"].append(result.name)
                 continue
             if year and year not in words:
-                rejected["year"] += 1
+                discarded["year"].append(result.name)
                 continue
             if incompatible_number:
-                rejected["sequel"] += 1
+                discarded["sequel"].append(result.name)
                 continue
             if episode_patterns:
                 compact = "".join(words)
                 if not any(pattern in compact for pattern in episode_patterns):
-                    rejected["episode"] += 1
+                    discarded["episode"].append(result.name)
                     continue
             score = 100 - best_position * 10
             if has_full_match:
@@ -348,6 +360,11 @@ class SearchService:
                 score += 2
             accepted.append((score, normalized_name, result))
 
+        rejected = {reason: len(names) for reason, names in discarded.items()}
+        for reason, names in discarded.items():
+            if names:
+                # Solo una muestra: una raíz corta («Elf») da cientos de nombres que no tienen nada que ver.
+                logger.info("Descartes de relevancia motivo=%s total=%d muestra=%r", reason, len(names), names[:10])
         logger.info("Filtro de relevancia: raw=%d aceptados=%d descartados=%s", len(results), len(accepted), rejected)
         return accepted
 
@@ -465,7 +482,8 @@ def _identity_conflict(
     - ``id``: el nombre declara otro ID del mismo tipo ({tvdb-393542} si se pidió 480821).
     - ``year``: lleva un año a más de uno del de la obra pedida («A Complete Unknown (2024)» no es la de 2016).
     - ``title``: película que solo coincide en la raíz del título («Océanos con David Attenborough» al pedir «David
-      Attenborough: Una vida en nuestro planeta») y ni empieza por ella ni lo confirma el año.
+      Attenborough: Una vida en nuestro planeta») y ni empieza por ella ni lo confirma el año, o a la que le falta el
+      número final del título («Blade Runner» al pedir «Blade Runner 2049»).
     - ``date``: serie que comparte título con otra, sin año en el nombre, y compartida antes de que se emitiera lo
       pedido (la T2 de «Scrubs» de 2001 al pedir la de 2026) o sin fecha con la que saberlo.
     """
@@ -475,8 +493,11 @@ def _identity_conflict(
     confirmed = bool(declared)
     if not metadata.year:
         return None
+    # Los años que son parte del título («Blade Runner 2049», «Space: 1999») no son el año de estreno.
+    # Entre paréntesis («Ghosts (2019)») sí es el de estreno, quizá de una homónima: ``clean_search_pattern`` lo quita.
+    title_years = {year for title in titles for year in _years(clean_search_pattern(title))} - {metadata.year}
     if media_type == "tv":
-        name_year = _leading_year(result.name)
+        name_year = _leading_year(result.name, title_years)
         if name_year:
             return "year" if abs(name_year - metadata.year) > 1 else None
         if confirmed or not metadata.shares_title:
@@ -484,9 +505,14 @@ def _identity_conflict(
         aired = _air_timestamp(metadata, season, episode)
         return "date" if not result.published_at or result.published_at < aired - _AIR_DATE_MARGIN else None
 
-    # Los años que son parte del título («Blade Runner 2049») no son el año de la película.
-    title_years = {int(year) for title in titles for year in _YEAR_TOKEN_RE.findall(title)} - {metadata.year}
-    span, following = _title_span(result.name, phrases)
+    span, following, phrase = _title_span(result.name, phrases)
+    if span and _is_year(phrase):
+        # «1917»: además del título, que abre el nombre, tiene que llevar el año de estreno o el ID.
+        years = _years(result.name)
+        years.remove(int(phrase[0]))
+        if confirmed or any(abs(year - metadata.year) <= 1 for year in years):
+            return None
+        return "year" if years else "title"
     if span:
         if following and _YEAR_TOKEN_RE.fullmatch(following):
             year = int(following)
@@ -494,6 +520,13 @@ def _identity_conflict(
                 year = next((y for y in _years(result.name[span[1] :]) if y not in title_years), metadata.year)
             if abs(year - metadata.year) > 1:
                 return "year"
+        if confirmed:
+            return None
+        # «Blade Runner [1080p]» no es «Blade Runner 2049»: falta el número final del título o el año de estreno.
+        endings = _final_years(titles, phrase, metadata.year)
+        years = _years(result.name)
+        if endings and not any(year in endings or abs(year - metadata.year) <= 1 for year in years):
+            return "title"
         return None
     if confirmed:
         return None
@@ -504,6 +537,20 @@ def _identity_conflict(
     words = normalize_text(_LEADING_TAGS_RE.sub("", result.name)).split()
     roots = [normalize_text(root).split() for root in title_roots(titles)]
     return None if years and any(words[: len(root)] == root for root in roots) else "title"
+
+
+def _final_years(titles: list[str], phrase: list[str], released: int) -> set[int]:
+    """Números con forma de año en que acaban los títulos que coinciden; vacío si alguno es así sin número."""
+    endings: set[int] = set()
+    for title in titles:
+        alias = normalize_text(clean_search_pattern(title))
+        if _without_years(alias).split() != phrase:
+            continue
+        last = alias.split()[-1]
+        if not _YEAR_TOKEN_RE.fullmatch(last) or int(last) == released:
+            return set()
+        endings.add(int(last))
+    return endings
 
 
 def _years(text: str) -> list[int]:
@@ -537,14 +584,25 @@ def _declared_ids(name: str, expected: dict[str, str]) -> list[tuple[str, str]]:
     return declared
 
 
+def _without_years(alias: str) -> str:
+    """Quita los años del título para comparar, salvo que el título sea solo un año («1917»)."""
+    return " ".join(_YEAR_TOKEN_RE.sub("", alias).split()) or alias
+
+
+def _is_year(phrase: list[str]) -> bool:
+    return len(phrase) == 1 and bool(_YEAR_TOKEN_RE.fullmatch(phrase[0]))
+
+
 def _title_phrases(titles: list[str]) -> list[list[str]]:
-    aliases = [_YEAR_TOKEN_RE.sub("", normalize_text(clean_search_pattern(title))).strip() for title in titles]
+    aliases = [_without_years(normalize_text(clean_search_pattern(title))) for title in titles]
     unique = dict.fromkeys(alias for alias in aliases if alias)
     return sorted((alias.split() for alias in unique), key=len, reverse=True)
 
 
-def _title_span(name: str, phrases: list[list[str]]) -> tuple[tuple[int, int] | None, str | None]:
-    """Posición (en caracteres) del título en las 3 primeras palabras del nombre y la palabra que lo sigue.
+def _title_span(
+    name: str, phrases: list[list[str]]
+) -> tuple[tuple[int, int] | None, str | None, list[str]]:
+    """Posición (en caracteres) del título en las 3 primeras palabras del nombre, la palabra que lo sigue y el título.
 
     Si esa palabra es un año, la posición lo incluye (y su paréntesis o corchete de cierre).
     """
@@ -561,8 +619,8 @@ def _title_span(name: str, phrases: list[list[str]]) -> tuple[tuple[int, int] | 
                 stop = spans[end][2]
                 if stop < len(name) and name[stop] in ")]":
                     stop += 1
-            return (spans[start][1], stop), following
-    return None, None
+            return (spans[start][1], stop), following, phrase
+    return None, None, []
 
 
 def _with_display_title(
@@ -628,12 +686,11 @@ def _drop_unopened_closers(rest: str, prefix: str) -> str:
     return "".join(kept)
 
 
-def _leading_year(name: str) -> int | None:
-    """Primer año del nombre antes de la marca de temporada (el de estreno, por convención)."""
+def _leading_year(name: str, title_years: set[int]) -> int | None:
+    """Primer año del nombre antes de la marca de temporada (el de estreno, por convención), sin los del título."""
     head = name
     for pattern in (_SEASON_MARKER_RE, _SPANISH_SEASON_RE):
         match = pattern.search(head)
         if match:
             head = head[: match.start()]
-    found = _YEAR_TOKEN_RE.search(strip_diacritics(head))
-    return int(found.group(0)) if found else None
+    return next((year for year in _years(head) if year not in title_years), None)

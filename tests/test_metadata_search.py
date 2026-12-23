@@ -779,3 +779,87 @@ async def test_sonarr_metadata_gives_the_air_dates_and_tells_shared_titles():
     assert metadata.air_dates == {2: {1: "2026-09-30"}}
     assert not MediaMetadata(canonical_title="Scrubs").shares_title
     await http.aclose()
+
+
+def _kept(names: list[str], metadata: MediaMetadata, media_type: str = "movie", season: int | None = None) -> list[str]:
+    """Pasa los nombres por los dos filtros, como una búsqueda por ID."""
+    ranked = SearchService._filter_and_rank([_result(n) for n in names], metadata.titles, None, None, None, media_type)
+    ids = (None, None, "1") if media_type == "tv" else (None, "1", None)
+    kept = SearchService._apply_identity(ranked, metadata.titles, media_type, metadata, *ids, season)
+    return sorted(r.source_name or r.name for r in kept)
+
+
+def test_movie_title_ending_in_a_number_needs_it_or_the_release_year_or_the_id():
+    good = [
+        "Blade Runner (2017) 1080p.mkv",
+        "Blade Runner 2049 (2017) 1080p.mkv",
+        "Blade Runner 2049 [1080p].mkv",
+        "Blade Runner [1080p] {tmdb-1}.mkv",
+        "[Blade Runner 2017] Blade Runner 2049 (2017) [BDremux].mkv",
+    ]
+    bad = ["Blade Runner - [1080p].mkv", "Blade Runner (1982) [1080p].mkv"]
+    metadata = MediaMetadata(["Blade Runner 2049"], year=2017)
+    assert _kept(good + bad, metadata) == sorted(good)
+    # Si la película también se titula sin el número, no se exige.
+    both = MediaMetadata(["Death Race 2000", "Death Race"], year=1975)
+    assert _kept(["Death Race [1080p].mkv"], both) == ["Death Race [1080p].mkv"]
+    # El número al principio no se exige: el resto del título ya la distingue.
+    odyssey = MediaMetadata(["2001: A Space Odyssey"], year=1968)
+    names = ["2001 A Space Odyssey [1080p].mkv", "A Space Odyssey [1080p].mkv"]
+    assert _kept(names, odyssey) == names
+
+
+def test_movie_titled_with_just_a_year_is_found():
+    good = [
+        "1917 (2019) [1080p].mkv",
+        "1917.2019.1080p.mkv",
+        "[HDO] 1917 (2020) 1080p.mkv",
+        "1917 [1080p] {tmdb-1}.mkv",
+    ]
+    bad = ["1917 [1080p].mkv", "El inmigrante (1917) 1080p.mkv", "1917 (1970) 1080p.mkv", "El inmigrante 1917 2019.mkv"]
+    assert _kept(good + bad, MediaMetadata(["1917"], year=2019)) == sorted(good)
+    same = MediaMetadata(["1984"], year=1984)
+    assert _kept(["1984 (1984) 1080p.mkv", "1984 [1080p].mkv"], same) == ["1984 (1984) 1080p.mkv"]
+
+
+def test_series_with_a_year_in_the_title_are_found():
+    metadata = MediaMetadata(["1923"], canonical_title="1923", year=2022)
+    names = ["1923 (2022) S01 1080p", "1923 S01 1080p", "Otra cosa 1923 S01 1080p"]
+    assert _kept(names, metadata, "tv", 1) == names[:2]
+    space = MediaMetadata(["Space: 1999"], canonical_title="Space: 1999", year=1975)
+    names = ["Space 1999 (1975) S01 1080p", "Space 1999 S01 720p"]
+    assert _kept(names, space, "tv", 1) == names
+
+
+async def test_movie_titled_with_just_a_year_is_searched_with_its_release_year(caplog):
+    class Metadata:
+        async def details(self, query, imdb_id, tmdb_id, tvdb_id, media_type):
+            return MediaMetadata(["2012"], year=2009)
+
+    class AirDC:
+        queries: list[str] = []
+
+        async def search(self, variants, season, extensions):
+            self.queries.extend(variants)
+            return [_result("2012 (2009) 1080p.mkv"), _result("2012 (2012) 1080p.mkv", "2020-05-01")]
+
+    class Repository:
+        async def save_releases(self, results):
+            pass
+
+    air = AirDC()
+    service = SearchService(
+        cast(Any, air), cast(Any, Metadata()), cast(Any, Repository()), AsyncTTLCache(60, 1, 10), Settings(testing=True)
+    )
+    with caplog.at_level("INFO"):
+        found = await service.search(None, "2000", None, "14161", None, None, None)
+    assert air.queries == ["2012 2009", "2012"]
+    assert [r.name for r in found] == ["2012 (2009) 1080p.mkv"]
+    assert "Descartado motivo=year compartido=2020-05-01 nombre='2012 (2012) 1080p.mkv'" in caplog.text
+
+
+def test_a_year_in_brackets_in_an_alias_does_not_hide_the_homonym(caplog):
+    metadata = MediaMetadata(["Ghosts (US)", "Ghosts (2019)"], canonical_title="Ghosts (US)", year=2021)
+    with caplog.at_level("INFO"):
+        assert _kept(["Ghosts (2019) S01 1080p", "Fantasmas S01"], metadata, "tv", 1) == []
+    assert "motivo=title total=1 muestra=['Fantasmas S01']" in caplog.text
