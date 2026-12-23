@@ -11,6 +11,7 @@ logger = logging.getLogger(__name__)
 _YEAR_IN_QUERY_RE = re.compile(r"(?:\s|\()(\d{4})(?:\)|$)")
 # Servicio de metadatos que usa Sonarr: da el título exacto con el que Sonarr reconoce la serie.
 SONARR_METADATA_URL = "https://skyhook.sonarr.tv/v1/tvdb/shows/en"
+_TITLE_WITH_YEAR_RE = re.compile(r"\((?:19|20)\d{2}\)\s*$")
 _TRAILING_YEAR_RE = re.compile(r"\s*\(?\d{4}\)?\s*$")
 
 
@@ -28,6 +29,13 @@ class MediaMetadata:
     # Titulo canonico de la serie/pelicula (el que usan Sonarr/Radarr) y año de estreno.
     canonical_title: str | None = None
     year: int | None = None
+    # Fecha de emision (AAAA-MM-DD) de cada episodio, por temporada: {2: {1: "2026-09-30"}}.
+    air_dates: dict[int, dict[int, str]] = field(default_factory=dict)
+
+    @property
+    def shares_title(self) -> bool:
+        """TVDB añade el año al título («Scrubs (2026)») cuando ya existe otra serie que se llama igual."""
+        return bool(_TITLE_WITH_YEAR_RE.search(self.canonical_title or ""))
 
 
 class MetadataClient:
@@ -125,6 +133,7 @@ class MetadataClient:
             tmdb.original_language,
             canonical,
             sonarr.year or (tvmaze.year if media_type == "tv" and tvmaze.year else tmdb.year),
+            sonarr.air_dates,
         )
         ttl = self.failure_cache_ttl if had_error else self.cache_ttl
         if ttl > 0:
@@ -234,8 +243,16 @@ class MetadataClient:
             show = response.json()
             title = show.get("title") or None
             aliases = [a.get("title") for a in show.get("alternativeTitles", []) or [] if a.get("title")]
+            air_dates: dict[int, dict[int, str]] = {}
+            for item in show.get("episodes", []) or []:
+                number, aired = item.get("episodeNumber"), item.get("airDate")
+                if isinstance(item.get("seasonNumber"), int) and isinstance(number, int) and aired:
+                    air_dates.setdefault(item["seasonNumber"], {})[number] = str(aired)[:10]
             return MediaMetadata(
-                [t for t in [title, *aliases] if t], canonical_title=title, year=_year(show.get("firstAired"))
+                [t for t in [title, *aliases] if t],
+                canonical_title=title,
+                year=_year(show.get("firstAired")),
+                air_dates=air_dates,
             ), False
         except (httpx.HTTPError, KeyError, ValueError, AttributeError) as exc:
             logger.warning("No se pudieron obtener metadatos de Sonarr (SkyHook): %s", exc)

@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from typing import Any, cast
 
 import httpx
@@ -404,8 +405,17 @@ async def test_tvmaze_and_tmdb_give_canonical_title_and_year():
     await http.aclose()
 
 
-def _result(name: str) -> SearchResult:
-    return SearchResult(release_id=str(abs(hash(name)))[:40].ljust(40, "0"), name=name, size=2 * 1024**3)
+def _timestamp(day: str) -> int:
+    return int(datetime.fromisoformat(day).replace(tzinfo=UTC).timestamp())
+
+
+def _result(name: str, shared: str | None = None) -> SearchResult:
+    return SearchResult(
+        release_id=str(abs(hash(name)))[:40].ljust(40, "0"),
+        name=name,
+        size=2 * 1024**3,
+        published_at=_timestamp(shared) if shared else 0,
+    )
 
 
 def test_identity_rejects_other_ids_and_homonyms_and_renames_for_sonarr():
@@ -452,7 +462,7 @@ def test_identity_uses_canonical_title_and_keeps_names_without_ids():
 
 
 def test_identity_for_movies_only_rejects_conflicting_ids():
-    metadata = MediaMetadata(["Elf"], canonical_title="Elf", year=2003)
+    metadata = MediaMetadata(["Elf", "Elfo"], canonical_title="Elf", year=2003)
     results = [
         _result("Elf (2003) {imdb-tt0319343} 1080p"),
         _result("Elf (2003) [tmdbid-999] 1080p"),
@@ -570,7 +580,14 @@ async def test_sonarr_metadata_title_wins_for_series_and_keeps_its_year():
     assert (metadata.canonical_title, metadata.year) == ("Genesis (2026)", 2026)
     assert metadata.titles[:2] == ["Gènesi", "Genesis (2026)"]
     kept = SearchService._apply_identity(
-        [_result("Génesis S01 1080p NF WEB-DL ESP-CAT")], metadata.titles, "tv", metadata, None, None, "480821", 1
+        [_result("Génesis S01 1080p NF WEB-DL ESP-CAT", "2026-11-24")],
+        metadata.titles,
+        "tv",
+        metadata,
+        None,
+        None,
+        "480821",
+        1,
     )
     assert [r.name for r in kept] == ["Genesis (2026) S01 1080p NF WEB-DL ESP-CAT"]
     kept = SearchService._apply_identity(
@@ -578,7 +595,7 @@ async def test_sonarr_metadata_title_wins_for_series_and_keeps_its_year():
             _result("Gènesi (2026) S01 1080p"),
             _result("Gènesi (2026) (2026) S01 WEBDL"),
             _result("Génesis (Gantz Part 1) (2010) (Sub. japonés).mkv"),
-            _result("Genesis S01 2023 1080p"),
+            _result("Genesis S01 2023 1080p", "2026-11-24"),
         ],
         metadata.titles,
         "tv",
@@ -626,3 +643,139 @@ def test_identity_for_movies_rejects_a_different_year_after_the_title():
         [_result("2001 A Space Odyssey (1968) 1080p")], odyssey.titles, "movie", odyssey, "tt0062622", None, None
     )
     assert len(kept) == 1
+
+
+ATTENBOROUGH = [
+    "David Attenborough: Una vida en nuestro planeta",
+    "David Attenborough: A Life on Our Planet",
+]
+
+
+def test_identity_for_movies_needs_more_than_the_root_of_the_title():
+    metadata = MediaMetadata(ATTENBOROUGH, year=2020)
+    results = [
+        _result("Océanos con David Attenborough (2025) [WEB-DL 2160p DV+HDR10 x265 EAC3 5.1][Dual].mkv"),
+        _result("Océanos con David Attenborough [1080p].mkv"),
+        _result("Extinción con David Attenborough (2020) 1080p.mkv"),
+        _result("David Attenborough [1080p].mkv"),
+        _result("David Attenborough (2019) 1080p.mkv"),
+        _result("[HDO] David Attenborough (2020) 1080p.mkv"),
+        _result("Naturaleza - David Attenborough [1080p] {tmdb-664280}.mkv"),
+        _result("David Attenborough - Una vida en nuestro planeta [1080p].mkv"),
+        _result("David Attenborough A Life on Our Planet 2020 1080p.mkv"),
+    ]
+    kept = SearchService._apply_identity(results, metadata.titles, "movie", metadata, None, "664280", None)
+    assert [r.name for r in kept] == [r.name for r in results[4:]]
+    # Sin año conocido (p. ej. TMDB no responde) no hay con qué comprobarlo: no se descarta nada.
+    unknown = MediaMetadata(ATTENBOROUGH)
+    assert SearchService._apply_identity(results, unknown.titles, "movie", unknown, None, "664280", None) == results
+
+
+def test_identity_for_movies_ignores_a_year_that_belongs_to_the_title():
+    metadata = MediaMetadata(["Blade Runner 2049"], year=2017)
+    results = [
+        _result("Blade Runner 2049 (2017) 1080p"),
+        _result("Blade Runner 2049 1080p"),
+        _result("Blade Runner (1982) 1080p"),
+    ]
+    kept = SearchService._apply_identity(results, metadata.titles, "movie", metadata, None, "335984", None)
+    assert [r.name for r in kept] == ["Blade Runner 2049 (2017) 1080p", "Blade Runner 2049 1080p"]
+
+
+async def test_movie_search_continues_when_the_root_only_finds_other_movies():
+    class Metadata:
+        async def details(self, query, imdb_id, tmdb_id, tvdb_id, media_type):
+            return MediaMetadata(ATTENBOROUGH, year=2020)
+
+    class AirDC:
+        queries: list[str] = []
+
+        async def search(self, variants, season, extensions):
+            self.queries.extend(variants)
+            if variants == ["David Attenborough"]:
+                return [_result(f"Océanos {n} David Attenborough (2025) 1080p.mkv") for n in ("con", "de", "por")]
+            return [_result("David Attenborough - Una vida en nuestro planeta (2020) 1080p.mkv")]
+
+    class Repository:
+        async def save_releases(self, results):
+            pass
+
+    air = AirDC()
+    settings = Settings(testing=True, search_min_accepted_results=1)
+    service = SearchService(
+        cast(Any, air), cast(Any, Metadata()), cast(Any, Repository()), AsyncTTLCache(60, 1, 10), settings
+    )
+    found = await service.search(None, "2000", None, "664280", None, None, None)
+    assert air.queries == ["David Attenborough", "David Attenborough Una vida en nuestro planeta"]
+    assert [r.name for r in found] == ["David Attenborough - Una vida en nuestro planeta (2020) 1080p.mkv"]
+
+
+def _scrubs() -> MediaMetadata:
+    return MediaMetadata(
+        ["Scrubs", "Scrubs (2026)"],
+        canonical_title="Scrubs (2026)",
+        year=2026,
+        air_dates={1: {1: "2026-02-25"}, 2: {1: "2026-09-30", 9: "2026-12-02"}},
+    )
+
+
+def test_identity_rejects_the_older_series_with_the_same_title_by_its_date():
+    metadata = _scrubs()
+    results = [
+        _result("Scrubs S02 1080p AC3 5 1 x265 SPANISH", "2023-11-27"),
+        _result("Scrubs S02 720p"),
+        _result("Scrubs (2001) S02 1080p", "2026-11-01"),
+        _result("Scrubs T2 1080p", "2026-10-15"),
+        _result("Scrubs (2026) S02 2160p", "2023-11-27"),
+        _result("Scrubs {tvdb-465690} S02 480p", "2023-11-27"),
+    ]
+    kept = SearchService._apply_identity(results, metadata.titles, "tv", metadata, None, None, "465690", 2)
+    assert [r.name for r in kept] == [
+        "Scrubs (2026) S02 1080p",
+        "Scrubs (2026) S02 2160p",
+        "Scrubs (2026) S02 480p",
+    ]
+
+
+def test_identity_compares_the_air_date_of_the_requested_episode():
+    metadata = _scrubs()
+    results = [_result("Scrubs - 2x09 [1080p].mkv", "2026-10-01"), _result("Scrubs 2x09 720p.mkv", "2026-12-03")]
+    kept = SearchService._apply_identity(results, metadata.titles, "tv", metadata, None, None, "465690", 2, 9)
+    assert [r.name for r in kept] == ["Scrubs (2026) 2x09 720p.mkv"]
+    # Temporada sin fechas en los metadatos: cuenta el año de estreno de la serie.
+    results = [_result("Scrubs S03 1080p", "2023-11-27"), _result("Scrubs S03 720p", "2026-12-20")]
+    kept = SearchService._apply_identity(results, metadata.titles, "tv", metadata, None, None, "465690", 3)
+    assert [r.name for r in kept] == ["Scrubs (2026) S03 720p"]
+
+
+def test_identity_does_not_check_dates_when_the_title_is_unique():
+    metadata = MediaMetadata(
+        ["Prime Target"], canonical_title="Prime Target", year=2025, air_dates={1: {1: "2025-01-22"}}
+    )
+    results = [_result("Prime Target S01 1080p"), _result("Prime Target S01 720p", "2020-01-01")]
+    kept = SearchService._apply_identity(results, metadata.titles, "tv", metadata, None, None, "422598", 1)
+    assert [r.name for r in kept] == ["Prime Target (2025) S01 1080p", "Prime Target (2025) S01 720p"]
+
+
+async def test_sonarr_metadata_gives_the_air_dates_and_tells_shared_titles():
+    def handler(request: httpx.Request):
+        if request.url.path == "/v1/tvdb/shows/en/465690":
+            return httpx.Response(
+                200,
+                json={
+                    "title": "Scrubs (2026)",
+                    "firstAired": "2026-02-25",
+                    "episodes": [
+                        {"seasonNumber": 2, "episodeNumber": 1, "airDate": "2026-09-30"},
+                        {"seasonNumber": 2, "episodeNumber": 2},
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    metadata = await MetadataClient(http).details(None, tvdb_id="465690", media_type="tv")
+    assert metadata.shares_title
+    assert metadata.air_dates == {2: {1: "2026-09-30"}}
+    assert not MediaMetadata(canonical_title="Scrubs").shares_title
+    await http.aclose()
