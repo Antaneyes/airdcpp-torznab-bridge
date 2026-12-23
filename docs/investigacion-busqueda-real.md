@@ -99,23 +99,23 @@ Con sondeos cada `0.5 s` se observó que varios resultados llegan entre `1.5 s` 
 
 ## 4. Mejoras implementadas
 
-- **[app/services/airdcpp.py](file:///home/josh/Proyectos/airdcpp-torznab-bridge/app/services/airdcpp.py)**
+- **[app/services/airdcpp.py](../app/services/airdcpp.py)**
   - Espera automática de `queue_time` devuelto por `hub_search` (tanto en búsquedas normales como en `_search_and_download`, con tope seguro).
   - Uso de `file_type="video"` + `min_size=50 MiB` en búsquedas no-temporada con extensiones de vídeo; eliminación del typo `size_min`.
   - Corrección del cálculo de `availability` leyendo `users["count"]`.
   - Pre-filtrado inteligente en `_inspect_ambiguous_season_folders`: descarta carpetas con otro número de temporada (`SEASON_RE`), rutas no-TV (`/Juegos PC/`, `/Comics/`, `/Manga/`, `/Meta Quest/`, `/Musica/`, etc.), `Extras`, y aplica `folder_filter` por título/ID/año antes de abrir listas parciales, priorizando carpetas multitemporada y de mayor tamaño.
   - Reescritura de `_common_technical_suffix` con tokens canónicos compatibles con Sonarr (`WEB-DL`, `H.264`, `H.265`, `DDP 5.1`, `EAC3 5.1`, `BDRemux`, `AV1`), consenso por mayoría (≥ 80 %) con equivalencias (`x265`/`H.265`/`HEVC`, `x264`/`H.264`/`AVC`) y fallback tanto a la subcarpeta de temporada como a la carpeta raíz.
 
-- **[app/services/metadata.py](file:///home/josh/Proyectos/airdcpp-torznab-bridge/app/services/metadata.py)**
+- **[app/services/metadata.py](../app/services/metadata.py)**
   - Extracción de `year` (`release_date` / `first_air_date` en TMDB y `premiered` en TVMaze) y `tmdb_id` resuelto en `MediaMetadata`.
 
-- **[app/utils/text.py](file:///home/josh/Proyectos/airdcpp-torznab-bridge/app/utils/text.py)**
+- **[app/utils/text.py](../app/utils/text.py)**
   - `_NON_WORD_RE = re.compile(r"[\W_]+")` para separar correctamente nombres con `_`.
   - `title_roots` seguro ante títulos numéricos (`1917`, `Blade Runner 2049`) y preposiciones españolas (`Ataque a los Titanes`, `Bajo la misma estrella`).
   - `search_variants` sin año (series) prioriza títulos completos frente a raíces de una palabra.
   - `detect_languages` ampliado para `5.1Ingles`, locales `es-ES`/`en-US`, abreviaturas técnicas `es`/`en`/`lat` y resoluciones/códecs en bloques entre corchetes (`[1080p-es]`).
 
-- **[app/services/search.py](file:///home/josh/Proyectos/airdcpp-torznab-bridge/app/services/search.py)**
+- **[app/services/search.py](../app/services/search.py)**
   - Año automático desde TMDB en búsquedas de películas por ID sin `q`.
   - Retirada limpia de prefijos `[Ciclo ...]` / `[Grupo]` antes de validar inicio de título; solo se tolera 1 token previo si es año o índice numérico.
   - Preservación de títulos numéricos (`1917`), tolerancia a primera entrega de saga (`1`/`I` con año coincidente), equivalentes numerales (`dos`/`two`/`ii` ↔ `2`, etc.), ampliación de `_TITLE_BOUNDARY_RE` y rechazo de `Extras`/`Bonus`/`Featurettes` fuera de temporada 0.
@@ -123,7 +123,7 @@ Con sondeos cada `0.5 s` se observó que varios resultados llegan entre `1.5 s` 
   - Deduplicación archivo/carpeta considerando prefijos `[...]` y coincidencia directa de `(source_cid, carpeta_padre)`.
   - `_infer_languages` ya no añade `Spanish` sobre un lanzamiento que declara explícitamente solo otro idioma.
 
-- **[app/utils/music.py](file:///home/josh/Proyectos/airdcpp-torznab-bridge/app/utils/music.py) y [app/services/music.py](file:///home/josh/Proyectos/airdcpp-torznab-bridge/app/services/music.py)**
+- **[app/utils/music.py](../app/utils/music.py) y [app/services/music.py](../app/services/music.py)**
   - Separación de `_`, soporte de nombres scene (`artist-album-...`) y prefijos `CD`/`LP`/`Disc`.
   - Limpieza de `/` en variantes (`AC/DC` → `ACDC`, `AC DC`).
   - Protección completa de álbumes homónimos (carpetas raíz de discografía, `Artista (Año) - Otro Álbum`, `Año Artista - Otro Álbum`, bootlegs scene y `Tribute`).

@@ -762,6 +762,17 @@ def test_format_arr_release_title_normalizes_movies_tv_qualities_and_spanish():
     )
     assert t_num == "1917 (2019) [mHD 2160p, x265] SPANISH.mkv"
 
+    # Si ya trae un año entre paréntesis (p. ej. 300 (2006) vs TMDB 2007), no duplicar año
+    t_dup_y = format_arr_release_title(
+        "300 (2006).mkv",
+        item_type="file",
+        media_type="movie",
+        year="2007",
+        languages=[],
+        titles=["300"],
+    )
+    assert t_dup_y == "300 (2006).mkv"
+
     # Serie española con [MEGAPACK], T1, {tmdb-...} y año de alias español
     t3 = format_arr_release_title(
         "[MEGAPACK] Cómo conocí a vuestra madre (2005) {tmdb-1100} - T1 [WEB-DL 1080p x264 Dual][GrupoHDS]",
@@ -899,3 +910,41 @@ async def test_issue18_and_pr17_skyhook_air_date_homonym_protection():
         op_items, ["One Piece"], None, 1, None, "tv", tv_first_air_year="2023", metadata=md
     )
     assert {r.release_id for r in kept} == {"live_new", "no_ts"}
+
+
+async def test_homonymous_tv_series_do_not_collide_in_cache():
+    gib = 1024**3
+
+    class Metadata:
+        async def details(self, query, imdb_id, tmdb_id, tvdb_id, media_type):
+            if tvdb_id == "1980":
+                return MediaMetadata(["Shōgun"], "Shōgun", "Shōgun", "en", "1980", None, "Shōgun (1980)")
+            return MediaMetadata(["Shōgun"], "Shōgun", "Shōgun", "en", "2024", None, "Shōgun (2024)")
+
+    class AirDC:
+        calls = 0
+
+        async def search(self, variants, season, extensions, folder_filter=None):
+            self.calls += 1
+            return [
+                SearchResult(release_id="old", name="Shogun (1980) S01 720p", size=5 * gib, item_type="bundle"),
+                SearchResult(release_id="new", name="Shogun (2024) S01 2160p", size=40 * gib, item_type="bundle"),
+            ]
+
+    class Repository:
+        async def save_releases(self, results):
+            pass
+
+    air = AirDC()
+    service = SearchService(
+        cast(Any, air),
+        cast(Any, Metadata()),
+        cast(Any, Repository()),
+        AsyncTTLCache(60, 1, 10),
+        Settings(testing=True, search_min_accepted_results=1),
+    )
+    r_1980 = await service.search(None, "5000", None, None, "1980", 1, None)
+    r_2024 = await service.search(None, "5000", None, None, "2024", 1, None)
+    assert [r.release_id for r in r_1980] == ["old"]
+    assert [r.release_id for r in r_2024] == ["new"]
+    assert air.calls == 2

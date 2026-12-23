@@ -324,7 +324,7 @@ def format_arr_release_title(
             ed_text = ed_match.group(0).strip()
             stem = (stem[: ed_match.start()] + " " + stem[ed_match.end() :]).strip()
             stem = f"{stem} {ed_text}"
-        if year and not re.search(rf"\b{re.escape(year)}\b", stem):
+        if year and not re.search(rf"\b{re.escape(year)}\b|[\[(](?:19|20)\d{{2}}[\])]", stem):
             stem = f"{stem} ({year})"
 
     # 5. Series: limpiar {tmdb/tvdb} que rompen Sonarr, normalizar T1/Temporada 1 -> S01,

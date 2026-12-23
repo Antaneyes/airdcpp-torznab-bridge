@@ -137,7 +137,7 @@ class SearchService:
         key = "|".join(
             (
                 ",".join(normalize_text(v) for v in selected_variants),
-                str(year or ""),
+                str(year or tv_first_air_year or ""),
                 category_family,
                 str(season if season is not None else ""),
                 str(episode if episode is not None else ""),
