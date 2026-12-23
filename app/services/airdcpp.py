@@ -5,7 +5,7 @@ import logging
 import re
 import time
 import urllib.parse
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
@@ -13,20 +13,68 @@ import httpx
 
 from app.config import Settings
 from app.models import SearchResult
-from app.utils.text import detect_languages, episode_marker, normalize_text, season_pattern
+from app.utils.text import SEASON_RE, detect_languages, episode_marker, normalize_text, season_pattern
 
 logger = logging.getLogger(__name__)
 _VIDEO_EXTENSIONS = (".mkv", ".avi", ".mp4", ".m4v", ".mov", ".wmv", ".mpg", ".mpeg")
+_MIN_VIDEO_SIZE = 50 * 1024 * 1024
+_MAX_QUEUE_WAIT_SECONDS = 30.0
 _SEP_RE = re.compile(r"[ ._-]+")
 _INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_NON_TV_PATH_SEGMENTS = frozenset(
+    {
+        "juegos",
+        "juegos pc",
+        "games",
+        "pc games",
+        "comics",
+        "manga",
+        "lectura",
+        "ebooks",
+        "libros",
+        "audiolibros",
+        "musica",
+        "music",
+        "roms",
+        "meta quest",
+        "vrsrc",
+        "modelos 3d",
+        "software",
+        "programas",
+        "peliculas",
+        "movies",
+        "documentales",
+        "bso",
+        "soundtrack",
+        "soundtracks",
+        "discografias",
+        "discography",
+        "eadir",
+    }
+)
+_EXTRAS_NAME_RE = re.compile(
+    r"\b(?:extras?|bonus|featurettes?|making[ ._-]+of|behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes)\b",
+    re.I,
+)
 _TECH_SUFFIX_EXTRACTORS = (
-    ("resolution", re.compile(r"\b(2160p|4k|1080p|1080i|720p|576p|480p)\b", re.I)),
+    ("resolution", re.compile(r"\b(m?2160p|4k|uhd|m?1080p|1080i|m?720p|576p|480p)\b", re.I)),
     (
         "source",
-        re.compile(r"\b(AMZN[ ._-]*)?(WEB[ ._-]?DL|WEBRIP|BLU[ ._-]?RAY|BDRIP|BRRIP|REMUX|DVDRIP|HDTV)\b", re.I),
+        re.compile(
+            r"\b((?:AMZN|NF|DSNP|HMAX|ATVP)[ ._-]+)?"
+            r"(WEB[ ._-]?DL|WEBRIP|BLU[ ._-]?RAY|BDREMUX|UHDREMUX|UHDRIP|BDRIP|BRRIP|REMUX|DVDRIP|HDTV)\b",
+            re.I,
+        ),
     ),
-    ("audio", re.compile(r"\b(EAC3|DDP|DD|AC3|DTS|AAC|TRUEHD|ATMOS)(?:[ ._-]*\d[ .]?\d)?\b", re.I)),
-    ("codec", re.compile(r"\b(HEVC|H[ .]?265|H[ .]?264|AVC|X265|X264)\b", re.I)),
+    (
+        "audio",
+        re.compile(
+            r"\b(TRUEHD(?:[ ._-]*ATMOS)?|E[ -]?AC3|EAC3|DDP|DD\+|DD|AC3|DTS(?:[ ._-]?HD)?|AAC|OPUS|FLAC|ATMOS)"
+            r"(?:[ ._-]*(\d[ .]\d))?\b",
+            re.I,
+        ),
+    ),
+    ("codec", re.compile(r"\b(HEVC|H[ .]?265|H[ .]?264|AVC|X265|X264|AV1)\b", re.I)),
 )
 
 
@@ -93,12 +141,16 @@ class AirDCClient:
             raise AirDCError(f"No se pudo consultar la cola de AirDC++: {exc}") from exc
 
     async def search(
-        self, variants: list[str], season: int | None = None, extensions: tuple[str, ...] = ()
+        self,
+        variants: list[str],
+        season: int | None = None,
+        extensions: tuple[str, ...] = (),
+        folder_filter: Callable[[dict], bool] | None = None,
     ) -> list[SearchResult]:
         collected: dict[str, SearchResult] = {}
         async with self.search_semaphore:
             for variant in variants:
-                for result in await self._search_once(variant, season, extensions):
+                for result in await self._search_once(variant, season, extensions, folder_filter):
                     existing = collected.get(result.release_id)
                     if not existing or len(result.name) > len(existing.name):
                         collected[result.release_id] = result
@@ -124,14 +176,20 @@ class AirDCClient:
                 except httpx.HTTPError:
                     logger.warning("No se pudo eliminar la búsqueda AirDC++ %s", instance_id)
 
-    async def _search_once(self, query: str, season: int | None, extensions: tuple[str, ...]) -> list[SearchResult]:
+    async def _search_once(
+        self,
+        query: str,
+        season: int | None,
+        extensions: tuple[str, ...],
+        folder_filter: Callable[[dict], bool] | None = None,
+    ) -> list[SearchResult]:
         try:
             async with self._search_session() as instance_id:
                 query_data: dict[str, object] = {"pattern": query}
-                if season is not None:
-                    # Los ficheros descendientes permiten demostrar que una carpeta
-                    # generica contiene realmente la temporada solicitada.
-                    query_data.update(size_min=50 * 1024 * 1024)
+                if season is None and extensions:
+                    # En películas y episodios sueltos filtrar por tipo vídeo y tamaño mínimo
+                    # evita consumir el límite por usuario del protocolo ADC con nfo/jpg/srt/epub.
+                    query_data.update(file_type="video", min_size=_MIN_VIDEO_SIZE)
 
                 inspected_folders: set[tuple[str, str]] = set()
                 if season is not None:
@@ -141,7 +199,9 @@ class AirDCClient:
                     # directorios, que son los candidatos mas utiles para Sonarr.
                     directory_query = {**query_data, "file_type": "directory"}
                     dir_raw = await self._collect_search_results(instance_id, directory_query)
-                    raw = await self._inspect_ambiguous_season_folders(dir_raw, query, season, inspected_folders)
+                    raw = await self._inspect_ambiguous_season_folders(
+                        dir_raw, query, season, inspected_folders, folder_filter
+                    )
                     converted = self._convert_results(raw, query, season, extensions)
                     if converted:
                         logger.info(
@@ -158,7 +218,9 @@ class AirDCClient:
 
                 raw = await self._collect_search_results(instance_id, query_data)
                 if season is not None:
-                    raw = await self._inspect_ambiguous_season_folders(raw, query, season, inspected_folders)
+                    raw = await self._inspect_ambiguous_season_folders(
+                        raw, query, season, inspected_folders, folder_filter
+                    )
                 return self._convert_results(raw, query, season, extensions)
         except (httpx.HTTPError, KeyError, ValueError) as exc:
             raise AirDCError(f"Falló la búsqueda '{query}': {exc}") from exc
@@ -266,6 +328,21 @@ class AirDCClient:
             logger.info("No se pudo inspeccionar la carpeta %r: %s", folder.get("name"), exc)
             return None
 
+    @staticmethod
+    def _hub_search_queue_wait(response: httpx.Response, cap: float = _MAX_QUEUE_WAIT_SECONDS) -> float:
+        if not response.content:
+            return 0.0
+        try:
+            payload = response.json()
+        except ValueError:
+            return 0.0
+        if not isinstance(payload, dict):
+            return 0.0
+        queue_time_ms = float(payload.get("queue_time", 0) or 0)
+        if queue_time_ms <= 0:
+            return 0.0
+        return min(queue_time_ms / 1000.0, cap)
+
     async def _collect_search_results(self, instance_id: str | int, query_data: dict[str, object]) -> list[dict]:
         response = await self.http.post(
             f"{self.settings.airdcpp_url}/api/v1/search/{instance_id}/hub_search",
@@ -273,6 +350,14 @@ class AirDCClient:
             headers=self.headers,
         )
         response.raise_for_status()
+        queue_wait = self._hub_search_queue_wait(response)
+        if queue_wait > 0:
+            logger.info(
+                "Búsqueda en cola por intervalo del hub: esperando %.2fs pattern=%r",
+                queue_wait,
+                query_data.get("pattern"),
+            )
+            await asyncio.sleep(queue_wait)
         deadline = time.monotonic() + self.settings.search_timeout
         raw: list[dict] = []
         previous = -1
@@ -325,7 +410,12 @@ class AirDCClient:
                 continue
             tth = item.get("tth")
             users = item.get("users")
-            user_count = len(users) if isinstance(users, list | dict) else int(users or 0)
+            if isinstance(users, dict):
+                user_count = int(users.get("count", 1 if "user" in users else 0) or 0)
+            elif isinstance(users, list):
+                user_count = len(users)
+            else:
+                user_count = int(users or 0)
             availability = max(1, int(item.get("hits", 0) or 0), user_count)
             user = item.get("users", {}).get("user", {}) if isinstance(item.get("users"), dict) else {}
             source_cid = str(user.get("cid") or "") or None
@@ -425,7 +515,9 @@ class AirDCClient:
             coverage = child_size / folder_size if folder_size else 0
             if declared_files != len(descendants) and coverage < 0.98:
                 continue
-            suffix = AirDCClient._common_technical_suffix([str(child.get("name") or "") for child, _ in descendants])
+            suffix = AirDCClient._common_technical_suffix(
+                [str(child.get("name") or "") for child, _ in descendants], folder_name
+            )
             display = f"{folder_name} S{season:02d}"
             if suffix:
                 display += f" {suffix}"
@@ -433,35 +525,112 @@ class AirDCClient:
         return verified
 
     @staticmethod
-    def _common_technical_suffix(names: list[str], fallback_name: str = "") -> str:
+    def _format_tech_token(kind: str, raw_value: str) -> tuple[str, str]:
+        """Devuelve (clave_equivalencia, etiqueta_sonarr) para un atributo técnico."""
+        cleaned = _SEP_RE.sub(" ", raw_value).strip()
+        norm = normalize_text(cleaned)
+        if kind == "resolution":
+            low = norm.removeprefix("m")
+            if low in {"4k", "uhd", "2160p"}:
+                return "2160p", "2160p"
+            return low, low
+        if kind == "source":
+            parts = cleaned.split()
+            prefix = ""
+            if len(parts) >= 2 and parts[0].upper() in {"AMZN", "NF", "DSNP", "HMAX", "ATVP"}:
+                prefix = f"{parts[0].upper()} "
+                core = "".join(parts[1:]).lower()
+            else:
+                core = "".join(parts).lower()
+            canonical = {
+                "webdl": "WEB-DL",
+                "webrip": "WEBRip",
+                "bluray": "BluRay",
+                "bdremux": "BDRemux",
+                "uhdremux": "UHDRemux",
+                "uhdrip": "UHDRip",
+                "bdrip": "BDRip",
+                "brrip": "BRRip",
+                "remux": "Remux",
+                "dvdrip": "DVDRip",
+                "hdtv": "HDTV",
+            }.get(core, cleaned)
+            return core, f"{prefix}{canonical}"
+        if kind == "codec":
+            compact = norm.replace(" ", "")
+            if compact in {"hevc", "h265", "x265"}:
+                label = "H.265" if compact == "h265" else ("x265" if compact == "x265" else "HEVC")
+                return "hevc", label
+            if compact in {"avc", "h264", "x264"}:
+                label = "H.264" if compact == "h264" else ("x264" if compact == "x264" else "AVC")
+                return "avc", label
+            return compact, cleaned.upper() if compact == "av1" else cleaned
+        if kind == "audio":
+            ch_match = re.search(r"(\d)[ .](\d)$", raw_value.strip())
+            channels = f" {ch_match.group(1)}.{ch_match.group(2)}" if ch_match else ""
+            base = raw_value.strip()[: ch_match.start()].strip() if ch_match else raw_value.strip()
+            base_norm = normalize_text(base).replace(" ", "")
+            if base.upper() == "DD+" or base_norm in {"ddp", "eac3"}:
+                key = "eac3"
+                label = "DDP" if base_norm == "ddp" or base.upper() == "DD+" else "EAC3"
+            elif base_norm in {"ac3", "dd"}:
+                key = "ac3"
+                label = "AC3" if base_norm == "ac3" else "DD"
+            elif base_norm == "dtshd":
+                key, label = "dtshd", "DTS-HD"
+            elif base_norm == "truehdatmos":
+                key, label = "truehdatmos", "TrueHD Atmos"
+            else:
+                key = base_norm
+                label = _SEP_RE.sub(" ", base).strip()
+            return key, f"{label}{channels}"
+        return norm, cleaned
+
+    @staticmethod
+    def _common_technical_suffix(names: list[str], fallback_name: str = "", extra_fallback: str = "") -> str:
         common: list[str] = []
+        fallbacks = [fb for fb in (fallback_name, extra_fallback) if fb]
         for kind, pattern in _TECH_SUFFIX_EXTRACTORS:
-            values = []
+            counts: dict[str, tuple[int, str]] = {}
             for name in names:
                 match = pattern.search(name)
-                values.append(_SEP_RE.sub(" ", match.group(0)).strip() if match else "")
+                if not match:
+                    continue
+                key, label = AirDCClient._format_tech_token(kind, match.group(0))
+                prev_count, prev_label = counts.get(key, (0, label))
+                counts[key] = (prev_count + 1, prev_label if len(prev_label) >= len(label) else label)
             chosen = ""
-            if values and values[0]:
-                first_norm = normalize_text(values[0])
-                if all(normalize_text(value) == first_norm for value in values[1:]):
-                    chosen = values[0]
-            if not chosen and fallback_name:
-                fb_match = pattern.search(fallback_name)
-                if fb_match:
-                    chosen = _SEP_RE.sub(" ", fb_match.group(0)).strip()
+            if counts and names:
+                best_count, best_label = max(counts.values(), key=lambda entry: entry[0])
+                # Aceptamos mayoría clara (>= 80 %) para tolerar un episodio suelto sin etiqueta.
+                if best_count * 5 >= len(names) * 4:
+                    chosen = best_label
+            if not chosen:
+                for fb in fallbacks:
+                    fb_match = pattern.search(fb)
+                    if fb_match:
+                        _, chosen = AirDCClient._format_tech_token(kind, fb_match.group(0))
+                        break
             if chosen:
-                if kind == "resolution" and chosen.lower() == "4k":
-                    chosen = "2160p"
                 common.append(chosen)
         languages = [set(detect_languages(name)) for name in names]
         shared = set.intersection(*languages) if languages else set()
-        if not shared and fallback_name:
-            shared = set(detect_languages(fallback_name))
+        if not shared:
+            for fb in fallbacks:
+                fb_langs = set(detect_languages(fb))
+                if fb_langs:
+                    shared = fb_langs
+                    break
         if "Spanish" in shared:
             common.append("SPANISH")
         if "English" in shared:
             common.append("ENGLISH")
         return " ".join(common)
+
+    @staticmethod
+    def _is_non_tv_path(path: str) -> bool:
+        segments = [normalize_text(seg) for seg in path.replace("\\", "/").split("/") if seg]
+        return any(seg in _NON_TV_PATH_SEGMENTS for seg in segments[:-1])
 
     async def _inspect_ambiguous_season_folders(
         self,
@@ -469,22 +638,48 @@ class AirDCClient:
         query: str,
         season: int,
         inspected_folders: set[tuple[str, str]] | None = None,
+        folder_filter: Callable[[dict], bool] | None = None,
     ) -> list[dict]:
         """Inspecciona listas parciales solo cuando la respuesta no demuestra el contenido."""
         already_verified = self._verified_season_folders(raw, season)
         seen_folders = inspected_folders if inspected_folders is not None else set()
-        candidates: list[dict] = []
-        candidate_cids: set[str] = set()
+        eligible: list[dict] = []
         for item in raw:
             raw_type = item.get("type", {})
             if not isinstance(raw_type, dict) or raw_type.get("id") != "directory":
                 continue
-            if str(item.get("id")) in already_verified or season_pattern(season).search(str(item.get("name") or "")):
+            name = str(item.get("name") or "")
+            if str(item.get("id")) in already_verified or season_pattern(season).search(name):
+                continue
+            # Si la carpeta declara explícitamente OTRA temporada (p. ej. S03 buscando S01),
+            # no merece abrir su lista remota.
+            if SEASON_RE.search(name):
+                continue
+            if season != 0 and _EXTRAS_NAME_RE.search(name):
                 continue
             if int(float(item.get("size", 0) or 0)) < 100 * 1024 * 1024:
                 continue
             if int(raw_type.get("files", 0) or 0) < 2:
                 continue
+            folder_path = str(item.get("path") or "")
+            if self._is_non_tv_path(folder_path):
+                continue
+            if folder_filter is not None and not folder_filter(item):
+                continue
+            eligible.append(item)
+
+        # Priorizar carpetas multitemporada (con subcarpetas) y mayor tamaño para aprovechar
+        # al máximo el límite season_inspect_max.
+        eligible.sort(
+            key=lambda it: (
+                -int(int((it.get("type") or {}).get("directories", 0) or 0) > 0),
+                -int(float(it.get("size", 0) or 0)),
+            )
+        )
+
+        candidates: list[dict] = []
+        candidate_cids: set[str] = set()
+        for item in eligible:
             users = item.get("users")
             user = users.get("user", {}) if isinstance(users, dict) else {}
             cid = str(user.get("cid") or "")
@@ -587,8 +782,11 @@ class AirDCClient:
                         selected_files.append({"name": name, "size": size, "tth": tth})
                 selected = target or folder
                 fallback_name = str(target.get("name") or "") if target else ""
+                folder_fallback = str(folder.get("name") or "")
                 suffix = self._common_technical_suffix(
-                    [str(value.get("name") or "") for value, _ in regular_marked], fallback_name
+                    [str(value.get("name") or "") for value, _ in regular_marked],
+                    fallback_name,
+                    folder_fallback,
                 )
                 display = f"{folder.get('name') or query} S{season:02d}" + (f" {suffix}" if suffix else "")
                 return {
@@ -753,6 +951,10 @@ class AirDCClient:
                     headers=self.headers,
                 )
                 hub_response.raise_for_status()
+                queue_wait = self._hub_search_queue_wait(hub_response, self.settings.download_search_timeout)
+                if queue_wait > 0:
+                    logger.info("Descarga en cola por intervalo del hub: esperando %.2fs", queue_wait)
+                    await asyncio.sleep(queue_wait)
                 deadline = time.monotonic() + self.settings.download_search_timeout
                 selected = None
                 expected_name = normalize_text(release.source_name or release.name)

@@ -21,7 +21,15 @@ MIN_VIDEO_SIZE = 50 * 1024 * 1024
 MIN_MOVIE_DIRECTORY_SIZE = 300 * 1024 * 1024
 _YEAR_IN_QUERY_RE = re.compile(r"(?:\s|\()(\d{4})(?:\)|$)")
 _YEAR_TOKEN_RE = re.compile(r"\b(?:19|20)\d{2}\b")
-_WORD_SPAN_RE = re.compile(r"\w+")
+_BRACKETED_YEAR_RE = re.compile(r"[\[(]((?:19|20)\d{2})[\])]")
+_WORD_SPAN_RE = re.compile(r"[^\W_]+")
+_LEADING_BRACKET_PREFIX_RE = re.compile(r"^(?:\s*\[[^\]]*\]\s*(?:[-–—.]+\s*)?)+")
+_EXTERNAL_ID_TAG_RE = re.compile(r"[\[{]\s*(tmdb|tvdb|imdb)\s*[-=:]\s*(tt\d+|\d+)\s*[\]}]", re.I)
+_EXTRAS_RE = re.compile(
+    r"\b(?:extras?|bonus|featurettes?|making[ ._-]+of|behind[ ._-]+the[ ._-]+scenes"
+    r"|deleted[ ._-]+scenes|trailer|sample)\b",
+    re.I,
+)
 _BLOCK_OPENERS = ("(", "[", "{")
 _TITLE_BOUNDARY_RE = re.compile(
     r"^(?:"
@@ -30,17 +38,33 @@ _TITLE_BOUNDARY_RE = re.compile(
     r"|t\d{1,2}"
     r"|\d{1,2}x\d{1,3}"
     r"|temporada|season|staffel|temp|part|pt|ep|cap|capitulo|miniserie"
-    r"|2160p|1080p|720p|576p|480p|m1080p|m720p|microhd|bdremux|4k|uhd|hd|sd|hdr|hdr10|dv|sdr|10bit"
-    r"|web|webdl|webrip|bluray|bdrip|brrip|dvdrip|hdtv|hdrip|remux|repack|proper|remastered"
-    r"|extended|unrated|imax|complete|completa|pack|full|edicion|director|directors|cut|special|especial"
-    r"|amzn|nf|dsnp|atvp|hmax|a3p"
-    r"|h264|h265|x264|x265|hevc|avc|aac|ac3|eac3|ddp|dd|dts|atmos|truehd|flac|opus|mp3"
-    r"|spanish|espanol|castellano|cast|spa|esp|english|ingles|eng|dual|multi|vose|sub|subs"
+    r"|2160p|1080p|1080i|720p|576p|480p|m2160p|m1080p|m720p|microhd|bdremux|uhdremux|uhdrip|4k|uhd|hd|sd|hdr|hdr10|dv|dovi|sdr|10bits?"
+    r"|web|webdl|webrip|bluray|bdrip|brrip|dvdrip|hdtv|hdrip|remux|repack|proper|remastered|remasterizada"
+    r"|extended|extendida|unrated|imax|complete|completa|pack|full|edicion|edition|version|theatrical|criterion|open|v|director|directors|cut|special|especial|hybrid|custom|rotulado"
+    r"|amzn|nf|dsnp|atvp|hmax|a3p|bcore|bd|br"
+    r"|h264|h265|x264|x265|hevc|avc|av1|aac|ac3|eac3|ddp|dd|dts|atmos|truehd|flac|opus|mp3|mlp"
+    r"|spanish|espanol|castellano|cast|spa|esp|english|ingles|eng|dual|triaudio|multi|vose|sub|subs"
     r"|es|en|us|uk|fr|de|it|jp|kr|lat|latino"
     r"|mkv|mp4|avi|m4v|mov|wmv|mpg|mpeg"
     r"|tmdb|imdb|tvdb"
     r")$"
 )
+_NUMBER_EQUIVALENTS = {
+    "two": "2",
+    "dos": "2",
+    "ii": "2",
+    "2": "ii",
+    "three": "3",
+    "tres": "3",
+    "iii": "3",
+    "3": "iii",
+    "four": "4",
+    "cuatro": "4",
+    "iv": "4",
+    "five": "5",
+    "cinco": "5",
+    "v": "5",
+}
 _IGNORED_IDENTITY_WORDS = frozenset({"mkv", "mp4", "avi", "m4v", "mov", "wmv", "mpg", "mpeg"})
 _EXTERNAL_ID_PREFIXES = frozenset({"tmdb", "imdb", "tvdb"})
 _LANGUAGE_NAMES = {
@@ -89,7 +113,10 @@ class SearchService:
         if not titles:
             return []
         year_match = _YEAR_IN_QUERY_RE.search(query or "")
-        year = year_match.group(1) if year_match else None
+        query_year = year_match.group(1) if year_match else None
+        year = query_year or (metadata.year if media_type == "movie" else None)
+        tv_first_air_year = metadata.year if media_type == "tv" else None
+        expected_ids = self._expected_external_ids(imdb_id, tmdb_id or metadata.tmdb_id, tvdb_id)
         variants = search_variants(titles, year if year and media_type == "movie" else None)
         if season is not None and episode is not None:
             variants = [f"{variant} S{season:02d}E{episode:02d}" for variant in variants] + [
@@ -107,12 +134,34 @@ class SearchService:
                 str(episode if episode is not None else ""),
             )
         )
+        folder_filter = (
+            self._season_folder_filter(titles, tv_first_air_year, expected_ids)
+            if season is not None and episode is None
+            else None
+        )
 
         async def perform() -> list[SearchResult]:
             collected: dict[str, tuple[int, str, SearchResult]] = {}
             for position, variant in enumerate(selected_variants, start=1):
-                raw = await self.airdcpp.search([variant], season if episode is None else None, VIDEO_EXTENSIONS)
-                scored = self._filter_and_score(raw, titles, year, season, episode, media_type)
+                if folder_filter is not None:
+                    raw = await self.airdcpp.search(
+                        [variant],
+                        season if episode is None else None,
+                        VIDEO_EXTENSIONS,
+                        folder_filter=folder_filter,
+                    )
+                else:
+                    raw = await self.airdcpp.search([variant], season if episode is None else None, VIDEO_EXTENSIONS)
+                scored = self._filter_and_score(
+                    raw,
+                    titles,
+                    year,
+                    season,
+                    episode,
+                    media_type,
+                    tv_first_air_year=tv_first_air_year,
+                    expected_ids=expected_ids,
+                )
                 duplicates = 0
                 for entry in scored:
                     release_id = entry[2].release_id
@@ -149,6 +198,118 @@ class SearchService:
         return await self.cache.get_or_create(key, perform)
 
     @staticmethod
+    def _expected_external_ids(
+        imdb_id: str | None, tmdb_id: str | None, tvdb_id: str | None
+    ) -> dict[str, str]:
+        expected: dict[str, str] = {}
+        if imdb_id and imdb_id.strip():
+            raw_imdb = imdb_id.strip().lower()
+            expected["imdb"] = raw_imdb if raw_imdb.startswith("tt") else f"tt{raw_imdb}"
+        if tmdb_id and str(tmdb_id).strip().isdigit():
+            expected["tmdb"] = str(tmdb_id).strip()
+        if tvdb_id and str(tvdb_id).strip().isdigit():
+            expected["tvdb"] = str(tvdb_id).strip()
+        return expected
+
+    @staticmethod
+    def _check_external_ids(text: str, expected_ids: dict[str, str]) -> tuple[bool, bool]:
+        """Devuelve (conflicto, coincidencia) comparando etiquetas {tmdb/tvdb/imdb-...}."""
+        if not expected_ids:
+            return False, False
+        matched = False
+        for match in _EXTERNAL_ID_TAG_RE.finditer(text):
+            kind = match.group(1).lower()
+            val = match.group(2).lower()
+            if kind == "imdb" and val.isdigit():
+                val = f"tt{val}"
+            expected = expected_ids.get(kind)
+            if expected:
+                if val != expected:
+                    return True, False
+                matched = True
+        return False, matched
+
+    @staticmethod
+    def _strip_leading_bracket_prefix(text: str) -> str:
+        """Elimina prefijos de colección/grupo `[Ciclo ...] - ` si queda título detrás."""
+        stripped = _LEADING_BRACKET_PREFIX_RE.sub("", text, count=1).strip()
+        if stripped and _WORD_SPAN_RE.search(stripped):
+            return stripped
+        return text
+
+    @staticmethod
+    def _build_phrases(titles: list[str], year: str | None) -> tuple[list[str], list[tuple[list[str], bool]]]:
+        raw_aliases = [normalize_text(clean_search_pattern(title)) for title in titles]
+        full_aliases: list[str] = []
+        for alias in raw_aliases:
+            if not alias:
+                continue
+            cleaned = alias
+            if year:
+                without_year = re.sub(rf"\b{re.escape(year)}\b", "", cleaned).strip()
+                cleaned = " ".join(without_year.split()) if without_year else cleaned
+            if cleaned:
+                full_aliases.append(cleaned)
+        # Variantes equivalentes de numerales ("Parte dos" <-> "Parte 2", "Gladiator II" <-> "Gladiator 2").
+        expanded_full: list[str] = []
+        for alias in full_aliases:
+            expanded_full.append(alias)
+            tokens = alias.split()
+            for idx, token in enumerate(tokens):
+                alt = _NUMBER_EQUIVALENTS.get(token)
+                if alt:
+                    variant_tokens = list(tokens)
+                    variant_tokens[idx] = alt
+                    expanded_full.append(" ".join(variant_tokens))
+        full_aliases = list(dict.fromkeys(expanded_full))
+        full_aliases_set = set(full_aliases)
+        root_aliases = [normalize_text(root) for root in title_roots(titles, year)]
+        root_aliases = [alias for alias in root_aliases if alias and alias not in full_aliases_set]
+        phrases = [(alias.split(), True) for alias in full_aliases] + [(alias.split(), False) for alias in root_aliases]
+        return full_aliases, phrases
+
+    @staticmethod
+    def _season_folder_filter(
+        titles: list[str], tv_first_air_year: str | None, expected_ids: dict[str, str]
+    ):
+        _, phrases = SearchService._build_phrases(titles, None)
+
+        def matches(item: dict) -> bool:
+            name = str(item.get("name") or "")
+            path = str(item.get("path") or "")
+            conflict, _ = SearchService._check_external_ids(f"{name} {path}", expected_ids)
+            if conflict:
+                return False
+            if tv_first_air_year and tv_first_air_year.isdigit():
+                first_year = int(tv_first_air_year)
+                for y_match in _BRACKETED_YEAR_RE.finditer(name):
+                    if int(y_match.group(1)) < first_year - 1:
+                        return False
+            candidate = SearchService._strip_leading_bracket_prefix(strip_diacritics(name).lower())
+            spans = [(m.group(0), m.start(), m.end()) for m in _WORD_SPAN_RE.finditer(candidate)]
+            words = [s[0] for s in spans]
+            word_count = len(words)
+            for phrase, _ in phrases:
+                plen = len(phrase)
+                if word_count < plen:
+                    continue
+                for index in range(min(2, word_count - plen + 1)):
+                    if index == 1 and not (words[0].isdigit() or _YEAR_TOKEN_RE.fullmatch(words[0])):
+                        continue
+                    if words[index : index + plen] != phrase:
+                        continue
+                    next_index = index + plen
+                    if next_index >= word_count:
+                        return True
+                    following = words[next_index]
+                    between = candidate[spans[next_index - 1][2] : spans[next_index][1]]
+                    if any(opener in between for opener in _BLOCK_OPENERS) or _TITLE_BOUNDARY_RE.fullmatch(following):
+                        return True
+            return False
+
+        return matches
+
+    @staticmethod
     def _filter_and_rank(
         results: list[SearchResult],
         titles: list[str],
@@ -156,8 +317,19 @@ class SearchService:
         season: int | None,
         episode: int | None,
         media_type: str = "movie",
+        tv_first_air_year: str | None = None,
+        expected_ids: dict[str, str] | None = None,
     ) -> list[SearchResult]:
-        scored = SearchService._filter_and_score(results, titles, year, season, episode, media_type)
+        scored = SearchService._filter_and_score(
+            results,
+            titles,
+            year,
+            season,
+            episode,
+            media_type,
+            tv_first_air_year=tv_first_air_year,
+            expected_ids=expected_ids,
+        )
         scored.sort(key=lambda item: (-item[0], item[1], -item[2].size))
         return [entry[2] for entry in scored]
 
@@ -169,21 +341,32 @@ class SearchService:
         season: int | None,
         episode: int | None,
         media_type: str = "movie",
+        tv_first_air_year: str | None = None,
+        expected_ids: dict[str, str] | None = None,
     ) -> list[tuple[int, str, SearchResult]]:
-        full_aliases = [normalize_text(clean_search_pattern(title)) for title in titles]
-        full_aliases = [_YEAR_TOKEN_RE.sub("", alias).strip() for alias in full_aliases]
-        full_aliases = list(dict.fromkeys(alias for alias in full_aliases if alias))
-        full_aliases_set = set(full_aliases)
-        root_aliases = [normalize_text(root) for root in title_roots(titles)]
-        root_aliases = [alias for alias in root_aliases if alias not in full_aliases_set]
-        phrases = [(alias.split(), True) for alias in full_aliases] + [(alias.split(), False) for alias in root_aliases]
+        full_aliases, phrases = SearchService._build_phrases(titles, year)
+        _sequel_words = frozenset({"ii", "iii", "iv", "v", "vi", "two", "dos", "three", "tres"})
+        title_has_sequel_num = any(
+            (tok.isdigit() and 2 <= int(tok) <= 20) or tok in _sequel_words
+            for alias in full_aliases
+            for tok in alias.split()
+        )
         episode_patterns = (
             (f"s{season:02d}e{episode:02d}", f"{season}x{episode:02d}")
             if season is not None and episode is not None
             else ()
         )
         accepted: list[tuple[int, str, SearchResult]] = []
-        rejected = {"size": 0, "type": 0, "title": 0, "year": 0, "sequel": 0, "episode": 0}
+        rejected = {
+            "size": 0,
+            "type": 0,
+            "title": 0,
+            "year": 0,
+            "sequel": 0,
+            "episode": 0,
+            "external_id": 0,
+            "extras": 0,
+        }
 
         for result in results:
             if result.item_type not in {"file", "directory", "bundle"}:
@@ -199,10 +382,25 @@ class SearchService:
             ):
                 rejected["size"] += 1
                 continue
-            ascii_lower = strip_diacritics(result.name).lower()
+            if season != 0 and _EXTRAS_RE.search(result.name):
+                rejected["extras"] += 1
+                continue
+            if expected_ids:
+                id_conflict, id_matched = SearchService._check_external_ids(
+                    f"{result.name} {result.source_path or ''}", expected_ids
+                )
+                if id_conflict:
+                    rejected["external_id"] += 1
+                    continue
+            else:
+                id_matched = False
+
+            full_ascii_lower = strip_diacritics(result.name).lower()
+            full_words = [m.group(0) for m in _WORD_SPAN_RE.finditer(full_ascii_lower)]
+            ascii_lower = SearchService._strip_leading_bracket_prefix(full_ascii_lower)
             spans = [(match.group(0), match.start(), match.end()) for match in _WORD_SPAN_RE.finditer(ascii_lower)]
             words = [span[0] for span in spans]
-            normalized_name = " ".join(words)
+            normalized_name = " ".join(full_words)
             word_count = len(words)
             best_position: int | None = None
             best_any_position: int | None = None
@@ -218,16 +416,35 @@ class SearchService:
                 for index in range(limit):
                     if words[index] != first_word or words[index : index + phrase_len] != phrase:
                         continue
+                    # Solo se permite un prefijo de 1 palabra delante del título si es un año
+                    # (p. ej. "(2001) Atlantis", "2001 Amelie") o índice numérico ("1 Jungla...").
+                    if index == 1 and not (words[0].isdigit() or _YEAR_TOKEN_RE.fullmatch(words[0])):
+                        continue
+                    if index > 1:
+                        continue
                     if best_any_position is None or index < best_any_position:
                         best_any_position = index
                     next_index = index + phrase_len
                     if next_index < word_count:
                         following = words[next_index]
-                        if following.isdigit() and following != year and 1 <= int(following) <= 20:
+                        is_saga_first = (
+                            media_type == "movie"
+                            and bool(year)
+                            and not title_has_sequel_num
+                            and following in {"1", "i"}
+                        )
+                        if (
+                            following.isdigit()
+                            and following != year
+                            and 1 <= int(following) <= 20
+                            and not is_saga_first
+                        ):
                             incompatible_number = True
                         between = ascii_lower[spans[next_index - 1][2] : spans[next_index][1]]
-                        boundary_ok = any(opener in between for opener in _BLOCK_OPENERS) or bool(
-                            _TITLE_BOUNDARY_RE.fullmatch(following)
+                        boundary_ok = (
+                            is_saga_first
+                            or any(opener in between for opener in _BLOCK_OPENERS)
+                            or bool(_TITLE_BOUNDARY_RE.fullmatch(following))
                         )
                     else:
                         boundary_ok = True
@@ -237,30 +454,48 @@ class SearchService:
                             best_position = index
                         if is_full:
                             has_full_match = True
-            if not has_boundary_match and media_type == "movie" and year and year in words and len(full_aliases) == 1:
+            if (
+                not has_boundary_match
+                and media_type == "movie"
+                and year
+                and year in full_words
+                and len(full_aliases) == 1
+            ):
                 # Sin alias localizado (p. ej. sin TMDB_API_KEY), permitimos subtítulos
                 # traducidos si la raíz del título está al principio y coincide el año.
-                has_boundary_match = best_any_position is not None and best_any_position <= 2
+                has_boundary_match = best_any_position is not None and best_any_position <= 1
                 best_position = best_any_position
-            # Los títulos deben aparecer como palabras completas, cerca del principio
-            # y cerrados por un bloque (...)/[...], año, marcador de temporada o etiqueta técnica.
-            if not has_boundary_match or best_position is None or best_position > 2:
+            # Los títulos deben aparecer como palabras completas al principio (tras quitar
+            # prefijos [Grupo/Ciclo]) y cerrados por bloque (...)/[...], año o etiqueta técnica.
+            if not has_boundary_match or best_position is None or best_position > 1:
                 rejected["title"] += 1
                 continue
-            if year and year not in words:
-                rejected["year"] += 1
-                continue
+            if year:
+                year_ok = year in full_words
+                if not year_ok and result.item_type == "file" and result.source_path:
+                    parent = result.source_path.replace("\\", "/").rstrip("/").rsplit("/", 1)[0].rsplit("/", 1)[-1]
+                    year_ok = year in normalize_text(parent).split()
+                if not year_ok:
+                    rejected["year"] += 1
+                    continue
+            if tv_first_air_year and tv_first_air_year.isdigit():
+                first_year = int(tv_first_air_year)
+                if any(int(m.group(1)) < first_year - 1 for m in _BRACKETED_YEAR_RE.finditer(result.name)):
+                    rejected["year"] += 1
+                    continue
             if incompatible_number:
                 rejected["sequel"] += 1
                 continue
             if episode_patterns:
-                compact = "".join(words)
+                compact = "".join(full_words)
                 if not any(pattern in compact for pattern in episode_patterns):
                     rejected["episode"] += 1
                     continue
             score = 100 - best_position * 10
             if has_full_match:
                 score += 25
+            if id_matched:
+                score += 15
             if year:
                 score += 10
             if result.tth:
@@ -275,7 +510,8 @@ class SearchService:
     @staticmethod
     def _deduplicate_file_directories(results: list[SearchResult]) -> list[SearchResult]:
         def identity_words(name: str) -> list[str]:
-            words = normalize_text(name).split()
+            stripped = SearchService._strip_leading_bracket_prefix(name)
+            words = normalize_text(stripped).split()
             cleaned: list[str] = []
             skip_identifier = False
             for word in words:
@@ -290,20 +526,52 @@ class SearchService:
                     cleaned.append(word)
             return cleaned
 
+        def parent_dir(path: str | None) -> str:
+            if not path:
+                return ""
+            norm = path.replace("\\", "/").rstrip("/")
+            if "/" not in norm:
+                return ""
+            return norm.rsplit("/", 1)[0].casefold() + "/"
+
+        def dir_path(path: str | None) -> str:
+            if not path:
+                return ""
+            return path.replace("\\", "/").rstrip("/").casefold() + "/"
+
         kept: list[SearchResult] = []
         # Índices separados por tipo (archivo vs directorio/bundle) para evitar
         # comparar elementos del mismo tipo y accesos repetidos a atributos.
-        file_entries: list[tuple[int, int, list[str], int]] = []
-        dir_entries: list[tuple[int, int, list[str], int]] = []
+        file_entries: list[tuple[int, int, list[str], int, str, str]] = []
+        dir_entries: list[tuple[int, int, list[str], int, str, str]] = []
         for candidate in results:
             duplicate_index = None
             candidate_words = identity_words(candidate.name)
             candidate_is_file = candidate.item_type == "file"
             candidate_size = candidate.size
             candidate_len = len(candidate_words)
+            candidate_cid = candidate.source_cid or ""
+            candidate_loc = parent_dir(candidate.source_path) if candidate_is_file else dir_path(candidate.source_path)
             opposite = dir_entries if candidate_is_file else file_entries
-            for entry_pos, (kept_index, existing_size, existing_words, existing_len) in enumerate(opposite):
+            for entry_pos, (
+                kept_index,
+                existing_size,
+                existing_words,
+                existing_len,
+                existing_cid,
+                existing_loc,
+            ) in enumerate(opposite):
                 larger = candidate_size if candidate_size > existing_size else existing_size
+                same_parent = bool(
+                    candidate_cid
+                    and candidate_cid == existing_cid
+                    and candidate_loc
+                    and candidate_loc == existing_loc
+                )
+                if same_parent:
+                    if abs(candidate_size - existing_size) <= max(1048576, larger // 20):
+                        duplicate_index = (kept_index, entry_pos)
+                        break
                 tolerance = larger // 500
                 if tolerance < 1048576:
                     tolerance = 1048576
@@ -319,7 +587,7 @@ class SearchService:
             if duplicate_index is None:
                 kept_index = len(kept)
                 kept.append(candidate)
-                entry = (kept_index, candidate_size, candidate_words, candidate_len)
+                entry = (kept_index, candidate_size, candidate_words, candidate_len, candidate_cid, candidate_loc)
                 (file_entries if candidate_is_file else dir_entries).append(entry)
                 continue
             kept_index, entry_pos = duplicate_index
@@ -328,7 +596,7 @@ class SearchService:
                 kept[kept_index] = candidate
                 opposite.pop(entry_pos)
                 (file_entries if candidate_is_file else dir_entries).append(
-                    (kept_index, candidate_size, candidate_words, candidate_len)
+                    (kept_index, candidate_size, candidate_words, candidate_len, candidate_cid, candidate_loc)
                 )
         return kept
 
@@ -344,13 +612,16 @@ class SearchService:
         for result in results:
             languages = detect_languages(result.name)
             if localized_is_distinct:
-                words = normalize_text(result.name).split()
+                words = normalize_text(SearchService._strip_leading_bracket_prefix(result.name)).split()
                 localized_match = any(
                     words[index : index + localized_len] == localized_words
                     for index in range(min(3, len(words) - localized_len + 1))
                 )
+                is_multi = "multi" in words or "dual" in words or "triaudio" in words
                 if localized_match:
-                    if "Spanish" not in languages:
+                    # No sobrescribimos un lanzamiento que declara explícitamente solo otro idioma
+                    # (p. ej. "Seven (1995) [2160p AV1 EN ac3 5.0]").
+                    if "Spanish" not in languages and (not languages or is_multi):
                         languages.append("Spanish")
                     if original_language and "multi" in words and original_language not in languages:
                         languages.append(original_language)

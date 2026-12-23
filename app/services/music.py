@@ -42,14 +42,31 @@ _GENERIC_PARENT_DIRS = frozenset(
     {
         "music",
         "musica",
+        "muzik",
         "audio",
         "flac",
         "mp3",
         "lossless",
         "albums",
         "album",
+        "discos",
+        "studio",
+        "artistas",
+        "artists",
         "discografia",
+        "discografias",
         "discography",
+        "bandas sonoras",
+        "soundtracks",
+        "soundtrack",
+        "ost",
+        "bso",
+        "conciertos",
+        "rock",
+        "metal",
+        "pop",
+        "jazz",
+        "redacted",
         "downloads",
         "descargas",
         "share",
@@ -59,6 +76,24 @@ _GENERIC_PARENT_DIRS = frozenset(
         "torrents",
         "airdcpp",
         "dc",
+    }
+)
+_EXCLUDED_MUSIC_PATH_SEGMENTS = frozenset(
+    {
+        "covers",
+        "artwork",
+        "scans",
+        "booklet",
+        "eadir",
+        "comics",
+        "lectura",
+        "libros",
+        "manga",
+        "juegos",
+        "games",
+        "conciertos",
+        "programas",
+        "karaokekanta",
     }
 )
 logger = logging.getLogger(__name__)
@@ -78,22 +113,33 @@ class MusicSearchService:
         self.settings = settings
 
     @staticmethod
+    def _clean_search_term(value: str) -> list[str]:
+        """Limpia barras y separadores que rompen la búsqueda ADC (p. ej. AC/DC -> ACDC, AC DC)."""
+        cleaned = " ".join(value.replace("/", " ").replace("\\", " ").split())
+        if "/" in value:
+            compact = " ".join(value.replace("/", "").replace("\\", "").split())
+            return [compact, cleaned] if compact != cleaned else [cleaned]
+        return [cleaned]
+
+    @staticmethod
     def variants(query: str | None, artist: str | None, album: str | None) -> list[str]:
         candidates: list[str] = []
         if artist and album:
-            candidates.append(f"{artist} {album}")
+            for clean_artist in MusicSearchService._clean_search_term(artist):
+                for clean_album in MusicSearchService._clean_search_term(album):
+                    candidates.append(f"{clean_artist} {clean_album}")
             # Solo el álbum encuentra carpetas "Álbum (Año)" bajo "Artista/" en
             # clientes que comparan los términos con el nombre y no con la ruta.
             # Un título corto ("Ten", "21") devolvería demasiado ruido.
             album_words = loose_words(album)
             if len(album_words) >= 2 or len("".join(album_words)) >= 6:
-                candidates.append(album)
+                candidates.extend(MusicSearchService._clean_search_term(album))
         elif album:
-            candidates.append(album)
+            candidates.extend(MusicSearchService._clean_search_term(album))
         elif artist:
-            candidates.append(artist)
+            candidates.extend(MusicSearchService._clean_search_term(artist))
         if query and not candidates:
-            candidates.append(query)
+            candidates.extend(MusicSearchService._clean_search_term(query))
         variants: list[str] = []
         seen: set[str] = set()
         for candidate in candidates:
@@ -169,11 +215,23 @@ class MusicSearchService:
             if looks_like_video(name):
                 rejected["video"] += 1
                 continue
+            parent_segments = [normalize_text(seg) for seg in path_segments(path)[:-1]]
+            if any(seg in _EXCLUDED_MUSIC_PATH_SEGMENTS for seg in parent_segments):
+                rejected["discography"] += 1
+                continue
             score = 100
             if album:
                 if looks_like_discography(name):
                     rejected["discography"] += 1
                     continue
+                # En álbumes homónimos ("Metallica" / "Metallica"), evitar aceptar la carpeta
+                # raíz de discografía del artista (/Musica/Metallica/ o /Discografias/Metallica/).
+                if artist and loose_words(name) == loose_words(artist):
+                    subdirs = int(raw_type.get("directories", 0) or 0) if isinstance(raw_type, dict) else 0
+                    _, artist_in_parent = artist_matches(artist, "", path)
+                    if subdirs >= 3 or not artist_in_parent:
+                        rejected["discography"] += 1
+                        continue
                 position = album_match_position(album, name, artist)
                 if position is None:
                     rejected["album"] += 1

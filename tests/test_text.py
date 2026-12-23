@@ -41,3 +41,21 @@ def test_normalization_and_variants():
     assert detect_languages("Movie [CastellanoInglés EAC3 5.1]") == ["Spanish", "English"]
     assert detect_languages("The Cast (2024) 1080p") == []
     assert detect_languages("Ingmar Bergman Collection") == []
+    assert normalize_text("metallica-master_of_puppets_1986") == "metallica master of puppets 1986"
+    assert title_roots(["Ataque a los Titanes"]) == ["Ataque a los Titanes"]
+    assert title_roots(["1917"]) == ["1917"]
+    assert title_roots(["Blade Runner 2049"], "2017") == ["Blade Runner 2049"]
+    assert detect_languages("Oppenheimer (2023) [Castellano DTS;AC3 5.1Ingles AC3 5.1]") == ["Spanish", "English"]
+    assert detect_languages("Jungla de cristal (1988)[BluRayRip.1080p.Dual DTS(es-ES)DTS(en-Us)]") == [
+        "Spanish",
+        "English",
+    ]
+    assert detect_languages("Oppenheimer.(2023).BDRemux.1080p.ESP.DTS.5.1.EN.DTS-HD.5.1.Subs.mkv") == [
+        "Spanish",
+        "English",
+    ]
+    assert detect_languages("T.1 [1080p-es]") == ["Spanish"]
+    assert detect_languages("La sociedad de la nieve (2023).1080p.NF.WEBDL.LAT-ING DDP 5.1.mkv") == [
+        "Spanish",
+        "English",
+    ]

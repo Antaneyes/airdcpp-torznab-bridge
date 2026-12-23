@@ -18,6 +18,8 @@ class MediaMetadata:
     localized_title: str | None = None
     original_title: str | None = None
     original_language: str | None = None
+    year: str | None = None
+    tmdb_id: str | None = None
 
 
 class MetadataClient:
@@ -74,9 +76,10 @@ class MetadataClient:
 
         found: list[str] = []
         tmdb = MediaMetadata()
+        tvmaze_year: str | None = None
         had_error = False
         if self.tmdb_api_key and (imdb_id or tvdb_id):
-            (tmdb, tmdb_failed), (tvmaze_titles, tvmaze_failed) = await asyncio.gather(
+            (tmdb, tmdb_failed), (tvmaze_titles, tvmaze_year, tvmaze_failed) = await asyncio.gather(
                 self._tmdb_details(query, imdb_id, tmdb_id, media_type),
                 self._tvmaze_titles(imdb_id, tvdb_id),
             )
@@ -88,13 +91,21 @@ class MetadataClient:
             had_error = tmdb_failed
             found.extend(tmdb.titles)
         elif imdb_id or tvdb_id:
-            tvmaze_titles, tvmaze_failed = await self._tvmaze_titles(imdb_id, tvdb_id)
+            tvmaze_titles, tvmaze_year, tvmaze_failed = await self._tvmaze_titles(imdb_id, tvdb_id)
             had_error = tvmaze_failed
             found.extend(tvmaze_titles)
         if query:
             found.append(query)
         unique = list(dict.fromkeys(t.strip() for t in found if t and t.strip()))
-        metadata = MediaMetadata(unique, tmdb.localized_title, tmdb.original_title, tmdb.original_language)
+        resolved_year = tmdb.year or tvmaze_year
+        metadata = MediaMetadata(
+            unique,
+            tmdb.localized_title,
+            tmdb.original_title,
+            tmdb.original_language,
+            resolved_year,
+            tmdb.tmdb_id or tmdb_id,
+        )
         ttl = self.failure_cache_ttl if had_error else self.cache_ttl
         if ttl > 0:
             self._cache[key] = (time.monotonic() + ttl, metadata)
@@ -160,22 +171,36 @@ class MetadataClient:
             titles.extend(
                 (v.get("title") or v.get("name")) for v in alternatives if v.get("iso_3166_1") in {None, "ES"}
             )
-            return MediaMetadata([t for t in titles if t], localized, original, data.get("original_language")), False
+            date_str = str(data.get("release_date") or data.get("first_air_date") or "")
+            resolved_year = date_str[:4] if len(date_str) >= 4 and date_str[:4].isdigit() else None
+            return (
+                MediaMetadata(
+                    [t for t in titles if t],
+                    localized,
+                    original,
+                    data.get("original_language"),
+                    resolved_year,
+                    str(item_id),
+                ),
+                False,
+            )
         except (httpx.HTTPError, KeyError, ValueError) as exc:
             logger.warning("No se pudieron obtener metadatos de TMDB: %s", exc)
             return MediaMetadata(), True
 
-    async def _tvmaze_titles(self, imdb_id: str | None, tvdb_id: str | None) -> tuple[list[str], bool]:
+    async def _tvmaze_titles(self, imdb_id: str | None, tvdb_id: str | None) -> tuple[list[str], str | None, bool]:
         try:
             params = {"imdb" if imdb_id else "thetvdb": imdb_id or tvdb_id}
             response = await self.client.get(
                 "https://api.tvmaze.com/lookup/shows", params=params, follow_redirects=True
             )
             if response.status_code == 404:
-                return [], False
+                return [], None, False
             response.raise_for_status()
             show = response.json()
             titles = [show.get("name")]
+            premiered = str(show.get("premiered") or "")
+            year = premiered[:4] if len(premiered) >= 4 and premiered[:4].isdigit() else None
             if show.get("id"):
                 aliases = await self.client.get(f"https://api.tvmaze.com/shows/{show['id']}/akas")
                 aliases.raise_for_status()
@@ -184,7 +209,7 @@ class MetadataClient:
                     for a in aliases.json()
                     if not a.get("country") or a.get("country", {}).get("code") == "ES"
                 )
-            return [t for t in titles if t], False
+            return [t for t in titles if t], year, False
         except (httpx.HTTPError, KeyError, ValueError) as exc:
             logger.warning("No se pudieron obtener metadatos de TVMaze: %s", exc)
-            return [], True
+            return [], None, True

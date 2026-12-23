@@ -311,7 +311,7 @@ async def test_download_falls_back_to_other_user_with_same_tth_and_checks_hub_se
             ["01x01 Piloto.mkv", "01x02 Episodio.mkv"],
             fallback_name="Temporada 1 [4K WEB-DL x265 Dual]",
         )
-        == "2160p WEB DL x265 SPANISH"
+        == "2160p WEB-DL x265 SPANISH"
     )
     assert AirDCClient._common_technical_suffix(["Show.S01E01.1080i.HDTV.mkv", "Show.S01E02.1080i.HDTV.mkv"]) == (
         "1080i HDTV"
@@ -372,7 +372,7 @@ def test_generic_folder_is_verified_from_descendant_episodes():
     results = client._convert_results([parent, *children], "La casa de los espíritus", 1, (".mkv",))
 
     assert len(results) == 1
-    assert results[0].name == "La casa de los espíritus (2026) S01 1080p WEB DL SPANISH"
+    assert results[0].name == "La casa de los espíritus (2026) S01 1080p WEB-DL SPANISH"
     assert results[0].source_name == parent["name"]
     assert results[0].source_path == parent["path"]
 
@@ -911,4 +911,117 @@ async def test_season_validation_ignores_episode_zero_specials():
     ]
     verified = client._verified_season_folders([parent, *children], 2)
     assert verified == {"parent": "Mr. Robot (2015) S02 1080p"}
+    await http.aclose()
+
+
+async def test_hub_search_waits_for_queue_time_and_sets_video_filter():
+    hub_payloads = []
+    polls = 0
+
+    def handler(request: httpx.Request):
+        nonlocal polls
+        path = request.url.path
+        if path == "/api/v1/search" and request.method == "POST":
+            return httpx.Response(200, json={"id": 60})
+        if path.endswith("/hub_search"):
+            hub_payloads.append(request.read())
+            return httpx.Response(200, json={"queue_time": 50, "queued_count": 1, "search_id": "1"})
+        if "/results/0/" in path:
+            polls += 1
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 1,
+                        "name": "Movie.2024.1080p.mkv",
+                        "size": 100 * 1024 * 1024,
+                        "tth": "TTH-Q",
+                        "hits": 1,
+                        "users": {"count": 1, "user": {"cid": "C1", "hub_url": "adc://hub"}},
+                        "type": {"id": "file"},
+                    }
+                ],
+            )
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    client, http = make_client(handler)
+    results = await client.search(["Movie 2024"], extensions=(".mkv",))
+    assert len(results) == 1
+    assert results[0].availability == 1
+    assert b'"file_type":"video"' in hub_payloads[0]
+    assert b'"min_size":52428800' in hub_payloads[0]
+    assert polls >= 1
+    await http.aclose()
+
+
+async def test_season_inspection_skips_other_seasons_non_tv_paths_and_uses_folder_fallback():
+    opened_paths: list[str] = []
+
+    def handler(request: httpx.Request):
+        path = request.url.path
+        if path == "/api/v1/filelists" and request.method == "GET":
+            return httpx.Response(200, json=[])
+        if path == "/api/v1/filelists" and request.method == "POST":
+            body = request.content.decode()
+            opened_paths.append(body)
+            return httpx.Response(200, json={"id": "CID-OK"})
+        if path == "/api/v1/filelists/CID-OK" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={"state": {"id": "loaded"}, "location": {"path": "/Series/Chernobyl (2019) [4K DV]/"}},
+            )
+        if path == "/api/v1/filelists/CID-OK/items/0/1000":
+            return httpx.Response(
+                200,
+                json={
+                    "list_path": "/Series/Chernobyl (2019) [4K DV]/",
+                    "items": [
+                        {
+                            "name": f"Chernobyl.S01E0{n}.H.265.DD+5.1.mkv",
+                            "size": 500 * 1024 * 1024,
+                            "type": {"id": "file"},
+                        }
+                        for n in (1, 2)
+                    ],
+                },
+            )
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    client, http = make_client(handler)
+    raw = [
+        {
+            "id": 1,
+            "name": "Chernobyl S03",
+            "path": "/Series/Chernobyl S03/",
+            "size": 5 * 1024**3,
+            "type": {"id": "directory", "files": 5},
+            "users": {"user": {"cid": "CID-S3", "hub_url": "adc://hub"}},
+        },
+        {
+            "id": 2,
+            "name": "Chernobyl",
+            "path": "/Juegos PC/Chernobyl/",
+            "size": 50 * 1024**3,
+            "type": {"id": "directory", "files": 10},
+            "users": {"user": {"cid": "CID-GAME", "hub_url": "adc://hub"}},
+        },
+        {
+            "id": 3,
+            "name": "Chernobyl (2019) [4K DV]",
+            "path": "/Series/Chernobyl (2019) [4K DV]/",
+            "size": 10 * 1024**3,
+            "type": {"id": "directory", "files": 5, "directories": 0},
+            "users": {"user": {"cid": "CID-OK", "hub_url": "adc://hub"}},
+        },
+    ]
+    enriched = await client._inspect_ambiguous_season_folders(raw, "Chernobyl", 1)
+    assert len(opened_paths) == 1
+    assert "CID-OK" in opened_paths[0]
+    inspected = [item for item in enriched if item.get("_verified_display")]
+    assert len(inspected) == 1
+    assert inspected[0]["_verified_display"] == "Chernobyl (2019) [4K DV] S01 2160p DDP 5.1 H.265"
     await http.aclose()

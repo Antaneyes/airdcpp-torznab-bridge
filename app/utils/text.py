@@ -6,7 +6,7 @@ SEASON_RE = re.compile(
     r"\b(?:(?:S|T|Temporada|Season|Staffel|Temp|Part|Pt)\s*[._-]?\s*0?\d{1,2}|0?\d{1,2}\s*[ªºa]?\s*(?:Temporada|Temp))\b",
     re.I,
 )
-_NON_WORD_RE = re.compile(r"[^\w]+")
+_NON_WORD_RE = re.compile(r"[\W_]+")
 _BRACKETS_RE = re.compile(r"\[[^]]*]|\([^)]*\)")
 _CLEAN_WORDS_RE = re.compile(r"[\W_]+", flags=re.UNICODE)
 _TITLE_SPLIT_RE = re.compile(r"\s*(?::|–|—)\s*|\s+-\s+")
@@ -15,14 +15,32 @@ _EPISODE_SE_RE = re.compile(r"\bs\s*0?(\d{1,2})\s*e\s*0?(\d{1,3})\b", re.I)
 _EPISODE_X_RE = re.compile(r"\b0?(\d{1,2})\s*x\s*0?(\d{1,3})\b", re.I)
 
 _COMPACT_LANG_PAIR_RE = re.compile(r"\b(?:castellanoingles|espanolingles)\b")
-_TECHNICAL_AUDIO_RE = re.compile(r"^(?:ddp?|eac3|ac3|dts|aac|opus|truehd|flac|atmos|mp3|\d(?:\.\d)?)$")
-_SPANISH_RE = re.compile(r"\b(?:spanish|espanol|castellano|spa|esp|dual)\b")
-_ENGLISH_RE = re.compile(r"\b(?:english|ingles|eng)\b")
+_TECHNICAL_AUDIO_RE = re.compile(
+    r"^(?:ddp?\d?|eac3|ac3|dts|aac|opus|truehd|flac|atmos|mp3|mlp|pcm|lpcm"
+    r"|h264|h265|x264|x265|hevc|avc|av1|subs?|\d(?:\.\d)?)$"
+)
+_SPANISH_RE = re.compile(r"(?<![a-z])(?:spanish|espanol|castellano)\b|\b(?:spa|esp|dual)\b")
+_ENGLISH_RE = re.compile(r"(?<![a-z])(?:english|ingles)\b|\beng\b")
 _BRACKET_CONTENT_RE = re.compile(r"[\[({]([^\])}]+)[\])}]")
-_TECH_BLOCK_RE = re.compile(r"\b(?:audio|subs?|ac3|eac3|dts|aac|opus|truehd|flac|mp3|\d[._ ]\d)\b")
-_ES_WORD_RE = re.compile(r"\bes\b")
+_TECH_BLOCK_RE = re.compile(
+    r"\b(?:audio|subs?|ac3|eac3|ddp?|dts|aac|opus|truehd|flac|mp3|mlp|atmos"
+    r"|2160p|1080p|1080i|720p|576p|480p|m1080p|m720p|4k|uhd"
+    r"|x264|x265|h264|h265|hevc|avc|av1|hdr|hdr10|dv"
+    r"|bluray|bdrip|brrip|bdremux|uhdrip|uhdremux|webdl|webrip|web|hdtv|\d[._ ]\d)\b"
+)
+_ES_WORD_RE = re.compile(r"\b(?:es|lat|latino)\b")
 _EN_WORD_RE = re.compile(r"\ben\b")
+_ES_LOCALE_RE = re.compile(r"\bes(?:[-_ ](?:es|la|mx|419))\b")
+_EN_LOCALE_RE = re.compile(r"\ben(?:[-_ ](?:us|gb|uk|au|ca))\b")
 _SUBTITLE_ARTICLES = frozenset({"the", "el", "la", "a", "an", "un", "una"})
+_NON_ROOT_FIRST_WORDS = frozenset(
+    {
+        "a", "ante", "bajo", "con", "contra", "de", "del", "desde", "en", "entre", "hacia", "hasta", "para", "por",
+        "segun", "sin", "sobre", "tras", "el", "la", "los", "las", "un", "una", "todo", "toda", "todos", "todas",
+        "the", "of", "in", "on", "at", "to", "for", "from", "with", "into", "over", "under",
+    }
+)
+_SPANISH_AFTER_A = frozenset({"el", "la", "los", "las", "un", "una", "mi", "tu", "su", "lo"})
 
 
 def strip_diacritics(value: str) -> str:
@@ -47,19 +65,28 @@ def clean_search_pattern(value: str, max_words: int | None = None) -> str:
     return " ".join(words[:max_words] if max_words else words)
 
 
-def title_roots(titles: list[str]) -> list[str]:
+def title_roots(titles: list[str], year: str | None = None) -> list[str]:
     roots: list[str] = []
     seen: set[str] = set()
     for title in titles:
         root = _TITLE_SPLIT_RE.split(title, maxsplit=1)[0]
         clean = clean_search_pattern(root)
         words = clean.split()
-        if words and _YEAR_FULL_RE.fullmatch(words[-1]):
-            words.pop()
+        # Quita el año de estreno al final (p. ej. "Atlantis 2001"), pero nunca
+        # borra títulos que son un año ("1917") ni números futuros del título ("Blade Runner 2049").
+        if len(words) >= 2 and _YEAR_FULL_RE.fullmatch(words[-1]):
+            if (year and words[-1] == year) or (year is None and 1900 <= int(words[-1]) <= 2035):
+                words.pop()
         # Radarr elimina a veces los dos puntos de los subtítulos antes de
         # consultar el indexador: "Atlantis The Lost Empire 2001".
-        if len(words) >= 3 and normalize_text(words[1]) in _SUBTITLE_ARTICLES:
-            words = words[:1]
+        # Evitamos cortar títulos en español con preposición ("Ataque a los Titanes", "Bajo la misma estrella").
+        if len(words) >= 3:
+            first_norm = normalize_text(words[0])
+            second_norm = normalize_text(words[1])
+            third_norm = normalize_text(words[2])
+            spanish_prep_a = second_norm == "a" and (third_norm in _SPANISH_AFTER_A or len(words) < 4)
+            if first_norm not in _NON_ROOT_FIRST_WORDS and second_norm in _SUBTITLE_ARTICLES and not spanish_prep_a:
+                words = words[:1]
         clean = " ".join(words)
         normalized = normalize_text(clean)
         if clean and normalized not in seen:
@@ -71,14 +98,17 @@ def title_roots(titles: list[str]) -> list[str]:
 def search_variants(titles: list[str], year: str | None = None) -> list[str]:
     full_titles = [clean_search_pattern(title) for title in titles]
     full_titles = list(dict.fromkeys(title for title in full_titles if title))
-    roots = title_roots(titles)
-    with_year = roots + full_titles
-    candidates = (
-        [title if year in normalize_text(title).split() else f"{title} {year}" for title in with_year]
-        if year
-        else with_year
-    )
-    candidates.extend(roots + full_titles)
+    roots = title_roots(titles, year)
+    if year:
+        base = roots + full_titles
+        candidates = [title if year in normalize_text(title).split() else f"{title} {year}" for title in base]
+        candidates.extend(base)
+    else:
+        # Sin año (series), priorizamos los títulos completos antes que raíces cortas de una palabra
+        # para no inundar la búsqueda con carpetas no relacionadas.
+        multi_roots = [r for r in roots if len(r.split()) >= 2]
+        short_roots = [r for r in roots if len(r.split()) < 2]
+        candidates = full_titles + multi_roots + short_roots
     semantic_variants: list[str] = []
     seen_semantic: set[str] = set()
     for candidate in candidates:
@@ -134,15 +164,45 @@ def detect_languages(value: str) -> list[str]:
             for index, token in enumerate(tokens)
         )
 
-    if _SPANISH_RE.search(normalized) or compact_language_pair or technical_abbreviation("cast"):
+    def adjacent_to_language(abbreviation: str, peers: frozenset[str]) -> bool:
+        return any(
+            token == abbreviation
+            and (
+                (index > 0 and tokens[index - 1] in peers)
+                or (index + 1 < len(tokens) and tokens[index + 1] in peers)
+            )
+            for index, token in enumerate(tokens)
+        )
+
+    if (
+        _SPANISH_RE.search(normalized)
+        or compact_language_pair
+        or technical_abbreviation("cast")
+        or technical_abbreviation("es")
+        or technical_abbreviation("lat")
+        or technical_abbreviation("latino")
+        or adjacent_to_language("lat", frozenset({"ing", "eng", "en", "es", "esp", "spa"}))
+    ):
         languages.append("Spanish")
-    if _ENGLISH_RE.search(normalized) or compact_language_pair or technical_abbreviation("ing"):
+    if (
+        _ENGLISH_RE.search(normalized)
+        or compact_language_pair
+        or technical_abbreviation("ing")
+        or technical_abbreviation("en")
+        or adjacent_to_language("ing", frozenset({"esp", "spa", "cast", "lat", "latino", "es"}))
+    ):
         languages.append("English")
     for block in _BRACKET_CONTENT_RE.findall(value):
         normalized_block = normalize_text(block)
         block_tokens = normalized_block.split()
+        has_es_locale = bool(_ES_LOCALE_RE.search(normalized_block))
+        has_en_locale = bool(_EN_LOCALE_RE.search(normalized_block))
         technical = bool(_TECH_BLOCK_RE.search(normalized_block))
-        language_list = bool(block_tokens) and all(token in {"es", "en"} for token in block_tokens)
+        language_list = bool(block_tokens) and all(token in {"es", "en", "lat"} for token in block_tokens)
+        if has_es_locale and "Spanish" not in languages:
+            languages.append("Spanish")
+        if has_en_locale and "English" not in languages:
+            languages.append("English")
         if not (technical or language_list):
             continue
         if _ES_WORD_RE.search(normalized_block) and "Spanish" not in languages:

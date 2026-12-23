@@ -61,6 +61,28 @@ def test_album_match_requires_word_boundaries_and_known_prefix():
     assert album_match_position("Motomami", "MOTOMAMI Deluxe", "Rosalía") == 0
     assert album_match_position("Hybrid Theory", "Hybrid Theory Live Around The World", "Linkin Park") is None
     assert album_match_position("Hybrid Theory", "Hybrid Theory (Live at Download 2014)", "Linkin Park") == 0
+    # Casos reales del hub: scene con guiones bajos, Artista (Año) - Otro Álbum, y prefijos CD/LP.
+    assert (
+        album_match_position(
+            "Master of Puppets", "metallica-master_of_puppets-24-96-web-flac-remastered-2017-obzen", "Metallica"
+        )
+        == 0
+    )
+    assert album_match_position("Metallica", "Metallica (1984) - Ride The Lightning [FLAC]", "Metallica") is None
+    assert album_match_position("Metallica", "1986 Metallica - Master of Puppets (Remastered)", "Metallica") is None
+    assert (
+        album_match_position(
+            "Metallica",
+            "Metallica. [2004] Say Your Prayers Little One - The String Quartet Tribute To Metallica",
+            "Metallica",
+        )
+        is None
+    )
+    assert (
+        album_match_position("Metallica", "metallica-2009-05-04_stockholm_swe-web-flac-2009-pmp", "Metallica") is None
+    )
+    assert album_match_position("A Night at the Opera", "CD 04 - A Night At The Opera", "Queen") == 2
+    assert album_match_position("The Dark Side of the Moon", "LP 09 - The Dark Side Of The Moon", "Pink Floyd") == 2
 
 
 def test_artist_matches_name_path_articles_and_compact_names():
@@ -103,6 +125,13 @@ def test_display_name_adds_artist_year_and_codec_safely():
     assert display_name("Metallica - 1986 - Master Of Puppets [Japan Edition]", "Metallica", "FLAC") == (
         "Metallica - Master Of Puppets (1986) [Japan Edition] [FLAC]"
     )
+    assert display_name("2008-La ley innata (Album)", "Extremoduro", "FLAC") == (
+        "Extremoduro - La ley innata (Album) (2008) [FLAC]"
+    )
+    assert display_name("1991. Nevermind", "Nirvana", None) == "Nirvana - Nevermind (1991)"
+    assert display_name("2008 La Ley Innata", "Extremoduro", None) == "Extremoduro - La Ley Innata (2008)"
+    assert display_name("04 -Back In Black", "AC/DC", None) == "AC DC - Back In Black"
+    assert display_name("08 The Dark Side Of The Moon", "Pink Floyd", None) == "Pink Floyd - The Dark Side Of The Moon"
 
 
 def test_codec_from_files_counts_tracks_and_videos():
@@ -138,6 +167,30 @@ def test_music_variants_skip_short_generic_album_alone():
         "Motomami",
     ]
     assert MusicSearchService.variants("metallica 1991", None, None) == ["metallica 1991"]
+    assert MusicSearchService.variants(None, "AC/DC", "Back in Black") == [
+        "ACDC Back in Black",
+        "AC DC Back in Black",
+        "Back in Black",
+    ]
+
+
+def test_music_filter_rejects_self_titled_artist_root_and_covers_dirs():
+    raw = [
+        {
+            **directory(1, "Metallica", "/Musica/Discografias/Metallica/", size_mb=11000),
+            "type": {"id": "directory", "files": 120, "directories": 12},
+        },
+        directory(2, "Metallica (1991)", "/Share/Musica/Metallica/Metallica (1991)/", size_mb=444),
+        directory(
+            3,
+            "The Dark Side of the Moon [SMAS-11163]",
+            "/Musica/PINK FLOYD/[Covers]/The Dark Side of the Moon [SMAS-11163]/",
+            size_mb=193,
+        ),
+    ]
+    accepted = MusicSearchService.filter_and_score(raw, None, "Metallica", "Metallica")
+    assert [item["id"] for _, item in accepted] == [2]
+    assert MusicSearchService.filter_and_score([raw[2]], None, "Pink Floyd", "The Dark Side of the Moon") == []
 
 
 # --- API

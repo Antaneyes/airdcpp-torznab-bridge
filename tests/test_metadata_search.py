@@ -66,7 +66,7 @@ async def test_search_service_persists_results_and_uses_cache():
     class AirDC:
         calls = 0
 
-        async def search(self, variants, season, extensions):
+        async def search(self, variants, season, extensions, folder_filter=None):
             self.calls += 1
             return [
                 SearchResult(
@@ -121,7 +121,7 @@ async def test_single_episode_search_falls_back_to_1x01_format():
         def __init__(self):
             self.queries: list[str] = []
 
-        async def search(self, variants, season, extensions):
+        async def search(self, variants, season, extensions, folder_filter=None):
             self.queries.append(variants[0])
             if variants[0].endswith("1x01"):
                 return [
@@ -263,7 +263,7 @@ async def test_adaptive_search_uses_short_title_and_rejects_small_movie_director
     class AirDC:
         variants = []
 
-        async def search(self, variants, season, extensions):
+        async def search(self, variants, season, extensions, folder_filter=None):
             variant = variants[0]
             self.variants.append(variant)
             assert variant == "Atlantis 2001"
@@ -375,3 +375,139 @@ async def test_tmdb_resolves_by_imdb_and_query_and_retries_after_failure():
     assert by_query[:2] == ["Atlantis: El imperio perdido", "Atlantis: The Lost Empire"]
     assert calls["search"] == 1
     await http.aclose()
+
+
+def test_real_hub_edge_cases_prefixes_sequels_years_ids_and_languages():
+    gib = 1024**3
+
+    # 1. Prefijos [Ciclo ...] / [Marvel ...] aceptados y [WALL-E 2008.2] BURN-E / Venom rechazados.
+    matrix_results = [
+        SearchResult(
+            release_id="ciclo",
+            name="[Ciclo Keanu Reeves] - Matrix (1999) [Master 4K] [BDremux 1080p] {tmdb-603}.mkv",
+            size=32 * gib,
+            tth="T1",
+        ),
+        SearchResult(
+            release_id="m1",
+            name="[Matrix 1] Matrix (1999) [BDremux][DTS DUAL][HDSpain].mkv",
+            size=31 * gib,
+            tth="T2",
+        ),
+        SearchResult(
+            release_id="roman",
+            name="Matrix I [1999][1080p][Bluray][x264-WiKi][Dual+Subs].mkv",
+            size=13 * gib,
+            tth="T3",
+        ),
+    ]
+    kept = SearchService._filter_and_rank(matrix_results, ["Matrix", "The Matrix"], "1999", None, None, "movie")
+    assert {r.release_id for r in kept} == {"ciclo", "m1", "roman"}
+
+    false_pos = [
+        SearchResult(
+            release_id="burne",
+            name="[WALL-E 2008.2] BURN-E (2008) [1080p][AC3 5.1 DUAL][HDSpain].mkv",
+            size=1 * gib,
+            tth="T4",
+        ),
+        SearchResult(
+            release_id="venom",
+            name="[Marvel Spider-Man 2018] Venom (2018) [Remux HEVC 2160p DV].mkv",
+            size=40 * gib,
+            tth="T5",
+        ),
+    ]
+    assert SearchService._filter_and_rank([false_pos[0]], ["WALL·E"], "2008", None, None, "movie") == []
+    assert (
+        SearchService._filter_and_rank(
+            [false_pos[1]], ["Spider-Man: Un nuevo universo", "Spider-Man: Into the Spider-Verse"], "2018", None, None
+        )
+        == []
+    )
+
+    # 2. Disney Gallery no puede pasar como The Mandalorian, ni Extras como temporada.
+    tv_fp = [
+        SearchResult(
+            release_id="gallery",
+            name="Disney Gallery - Star Wars - The Mandalorian S01E01.1080p.mkv",
+            size=2 * gib,
+            tth="T6",
+        ),
+        SearchResult(
+            release_id="extras",
+            name="Breaking Bad T1 - Extras [BDRip 720p x264 AC3 2.0 VOSE]",
+            size=2 * gib,
+            item_type="directory",
+        ),
+    ]
+    assert (
+        SearchService._filter_and_rank([tv_fp[0]], ["The Mandalorian", "Star Wars: The Mandalorian"], None, 1, 1, "tv")
+        == []
+    )
+    assert SearchService._filter_and_rank([tv_fp[1]], ["Breaking Bad"], None, 1, None, "tv") == []
+
+    # 3. Películas con título numérico ("1917" por TMDB ID sin q) y equivalencias ("Parte dos" <-> "Parte 2").
+    year_title = [SearchResult(release_id="y1917", name="1917 (2019) 1080p.mkv", size=6 * gib, tth="T7")]
+    ranked_1917 = SearchService._filter_and_rank(year_title, ["1917"], "2019", None, None, "movie")
+    assert [r.release_id for r in ranked_1917] == ["y1917"]
+    dune_num = [SearchResult(release_id="d2", name="Dune. Parte 2 (2024).mkv", size=8 * gib, tth="T8")]
+    assert [
+        r.release_id
+        for r in SearchService._filter_and_rank(dune_num, ["Dune: Parte dos", "Dune: Part Two"], "2024", None, None)
+    ] == ["d2"]
+
+    # 4. IDs externos conflictivos y año de estreno en series (Shogun 1980 vs Shōgun 2024).
+    shogun = [
+        SearchResult(release_id="s1980", name="Shogun (1980) S01", size=5 * gib, item_type="bundle"),
+        SearchResult(
+            release_id="s1980id",
+            name="Shogun (1980) {tvdb-80284} S01 720p",
+            size=7 * gib,
+            item_type="bundle",
+        ),
+        SearchResult(release_id="s2024", name="Shogun (2024) S01 2160p", size=60 * gib, item_type="bundle"),
+    ]
+    assert [
+        r.release_id
+        for r in SearchService._filter_and_rank(
+            shogun,
+            ["Shōgun"],
+            None,
+            1,
+            None,
+            "tv",
+            tv_first_air_year="2024",
+            expected_ids={"tvdb": "392184"},
+        )
+    ] == ["s2024"]
+
+    # 5. No añadir Spanish a un lanzamiento que declara explícitamente solo inglés.
+    en_only = [SearchResult(release_id="en", name="Seven (1995) [2160p AV1 EN ac3 5.0, EN ac3 2.0].mkv", size=9 * gib)]
+    SearchService._infer_languages(en_only, MediaMetadata(["Seven", "Se7en"], "Seven", "Se7en", "en"))
+    assert en_only[0].languages == ["English"]
+
+    # 6. Deduplicación por misma carpeta padre y prefijo [Atlantis 2001].
+    dedup = [
+        SearchResult(
+            release_id="f",
+            name="[Atlantis 2001] Atlantis. El imperio perdido (2001).mkv",
+            size=19 * gib,
+            item_type="file",
+            tth="T9",
+            source_cid="C1",
+            source_path=(
+                "/Movies/Atlantis. El imperio perdido (2001)/"
+                "[Atlantis 2001] Atlantis. El imperio perdido (2001).mkv"
+            ),
+        ),
+        SearchResult(
+            release_id="d",
+            name="Atlantis. El imperio perdido (2001)",
+            size=19 * gib,
+            item_type="directory",
+            source_cid="C1",
+            source_path="/Movies/Atlantis. El imperio perdido (2001)/",
+        ),
+    ]
+    assert [r.release_id for r in SearchService._deduplicate_file_directories(dedup)] == ["f"]
