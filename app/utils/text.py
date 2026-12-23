@@ -71,6 +71,14 @@ _UHDREMUX_RE = re.compile(r"\bUHDRemux\b", re.I)
 _BDREMUX_RE = re.compile(r"\bBDRemux\b", re.I)
 _FOURK_HDR_RE = re.compile(r"\b4KHDR\b", re.I)
 _BRACKET_4K_RE = re.compile(r"\[4K\]", re.I)
+_POST_MARKER_ANCHOR_RE = re.compile(
+    r"(?:\b(?:S\d{1,2}(?:E[P]?\d{1,3})?|\d{1,2}x\d{1,3})\b|[\[(]?(?:19|20)\d{2}[\])]?)",
+    re.I,
+)
+_BARE_RES_AFTER_MARKER_RE = re.compile(
+    r"(?<=[\s._\-\[(])(2160|1080|720)(?=(?:$|[\s._\-\])])(?![\s._-]*(?:kbps|mbps|mb|gb|hz|khz|fps)\b))",
+    re.I,
+)
 _EPISODE_SE_MULTI_RE = re.compile(
     r"\bs\s*0?(\d{1,2})\s*(?:ep?|e)\s*0?(\d{1,3})(?:\s*[-–—]?\s*(?:ep?|e)\s*0?(\d{1,3})|\s*-\s*0?(\d{1,3}))?\b",
     re.I,
@@ -307,6 +315,11 @@ def format_arr_release_title(
     # 3. Normalizar etiquetas técnicas españolas que Radarr/Sonarr degradan a WEBDL-720p/SDTV/480p.
     for pattern, repl in _QUALITY_NORMALIZERS:
         stem = pattern.sub(repl, stem)
+    if not _EXPLICIT_RES_RE.search(stem):
+        anchor = _POST_MARKER_ANCHOR_RE.search(stem)
+        if anchor:
+            tail = _BARE_RES_AFTER_MARKER_RE.sub(r"\1p", stem[anchor.end() :], count=1)
+            stem = stem[: anchor.end()] + tail
     if not _EXPLICIT_RES_RE.search(stem):
         if _UHDREMUX_RE.search(stem):
             stem = _UHDREMUX_RE.sub("UHDRemux 2160p", stem, count=1)

@@ -1197,9 +1197,23 @@ class AirDCClient:
                         selected = tth_fallback
                 if not selected:
                     raise AirDCError("No se encontró una fuente exacta para la descarga")
+                target_name = self._safe_target_name(release.name)
+                selected_name = str(selected.get("name") or "")
+                selected_type = selected.get("type")
+                is_file = (
+                    selected_type.get("id") == "file" if isinstance(selected_type, dict) else selected_type == "file"
+                )
+                if is_file and "." in selected_name:
+                    ext = "." + selected_name.rsplit(".", 1)[1]
+                    if len(ext) <= 6 and not target_name.lower().endswith(ext.lower()):
+                        target_name += ext
                 response = await self.http.post(
                     f"{self.settings.airdcpp_url}/api/v1/search/{instance_id}/results/{selected['id']}/download",
-                    json={"priority": 3, "target_directory": f"{self.settings.save_path.rstrip('/')}/"},
+                    json={
+                        "priority": 3,
+                        "target_directory": f"{self.settings.save_path.rstrip('/')}/",
+                        "target_name": target_name,
+                    },
                     headers=self.headers,
                 )
                 response.raise_for_status()

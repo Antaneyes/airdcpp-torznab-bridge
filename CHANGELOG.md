@@ -2,6 +2,13 @@
 
 All notable changes are documented here. This project follows semantic versioning.
 
+## [2.2.1] - 2026-12-23
+
+### Fixed
+
+- Single-file and direct search downloads (`_search_and_download`) now send the normalised `target_name` (preserving the file extension) to AirDC++, matching `_download_filelist_directory` and `_download_selected_files`. This ensures Radarr and Sonarr can automatically import downloaded files whose raw hub filename lacked a release year or used a non-canonical localised title (e.g. `Primetime [WEB-DL ...].mkv` → `Primetime [WEB-DL ...] (2026) SPANISH.mkv`).
+- Bare numeric resolutions (`2160`, `1080`, `720`) appearing without a `p` suffix after a year or season/episode marker (e.g. `Bright.Minds.7x02.1080.mkv`) are now normalised to `2160p`/`1080p`/`720p` so Sonarr/Radarr do not misclassify them as `720p`.
+
 ## [2.2.0] - 2026-12-23
 
 ### Added

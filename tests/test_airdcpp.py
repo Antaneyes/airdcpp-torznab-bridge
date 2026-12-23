@@ -303,6 +303,7 @@ async def test_download_falls_back_to_other_user_with_same_tth_and_checks_hub_se
     assert b'"file_type":"tth"' in hub_payloads[0]
     assert b'"pattern":"TTH-EXACT"' in hub_payloads[0]
     assert b'"target_directory":"/downloads/"' in download_payloads[0]
+    assert b'"target_name":"Movie.mkv"' in download_payloads[0]
     await http.aclose()
 
     assert AirDCClient._safe_target_name("Fate/Stay Night: S01?") == "Fate Stay Night S01"

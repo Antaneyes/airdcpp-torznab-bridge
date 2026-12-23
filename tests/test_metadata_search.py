@@ -848,6 +848,18 @@ def test_format_arr_release_title_normalizes_movies_tv_qualities_and_spanish():
     )
     assert t8 == "Ghosts (US) S01 [WEB-DL 1080p] SPANISH"
 
+    # Resolución suelta sin 'p' tras marcador de episodio/año (Bright.Minds.7x02.1080.mkv -> 1080p)
+    t9 = format_arr_release_title(
+        "Bright.Minds.7x02.1080.mkv",
+        item_type="file",
+        media_type="tv",
+        season=7,
+        episode=2,
+        languages=["Spanish"],
+        titles=["Bright Minds"],
+    )
+    assert t9 == "Bright.Minds.7x02.1080p SPANISH.mkv"
+
 
 async def test_issue18_and_pr17_skyhook_air_date_homonym_protection():
     from datetime import UTC, datetime
