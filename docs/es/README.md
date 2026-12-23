@@ -9,9 +9,10 @@ Puente compatible con Torznab y con el subconjunto de la API de qBittorrent util
 ## Funciones principales
 
 - Búsquedas Torznab de películas, episodios y temporadas.
-- Coincidencia estricta de título y año con alias opcionales de TMDB.
+- Coincidencia estricta de título, año e IDs externos (`tmdb`/`tvdb`/`imdb`) con metadatos de TMDB, TVMaze y SkyHook (Sonarr).
+- Normalización de títulos Torznab para Radarr/Sonarr (títulos canónicos de series, `T1`/`Temporada 1` → `S01`, calidades e idioma) conservando el nombre original para descargar en AirDC++.
 - Detección de español, inglés, dual y multi sin inventar idiomas ausentes.
-- Detección de temporadas en subcarpetas y selección de una temporada cuando varias comparten carpeta.
+- Detección profunda y saneado de temporadas en subcarpetas o carpetas mezcladas mediante descargas selectivas.
 - Fechas, tamaños y disponibilidad procedentes de AirDC++.
 - Cliente compatible con qBittorrent para seguimiento e importación en Arr.
 - Categorías configurables para varias instancias 1080p/4K.
@@ -39,7 +40,7 @@ docker compose ps
 curl http://localhost:8001/health/ready
 ```
 
-La imagen predeterminada es `ghcr.io/antaneyes/airdcpp-torznab-bridge:latest`. Para fijar la versión usa `BRIDGE_IMAGE_TAG=2.1.0`.
+La imagen predeterminada es `ghcr.io/antaneyes/airdcpp-torznab-bridge:latest`. Para fijar la versión usa `BRIDGE_IMAGE_TAG=2.2.0`.
 
 Si AirDC++ está en otro contenedor de la misma red Docker, usa `AIRDCPP_URL=http://airdcpp:5600` y conecta el bridge a esa red. Si AirDC++ publica el puerto 5600 en el host, usa `http://host.docker.internal:5600` con el `extra_hosts` incluido.
 

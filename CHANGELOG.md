@@ -2,6 +2,30 @@
 
 All notable changes are documented here. This project follows semantic versioning.
 
+## [2.2.0] - 2026-12-23
+
+### Added
+
+- Automatic hub anti-flood handling: honours `queue_time` returned by AirDC++ `hub_search` (for both searches and download source lookups) instead of wasting `SEARCH_TIMEOUT` while a search is still queued.
+- Torznab `tv-search` capabilities now advertise `tmdbid` (`q,season,ep,imdbid,tvdbid,tmdbid`).
+- Sonarr SkyHook metadata lookup (`skyhook.sonarr.tv/v1/tvdb/shows/en/{tvdb_id}`, executed in parallel with TMDB/TVMaze) to obtain the canonical Sonarr series title, premiere year and episode air dates, avoiding `importBlocked` on automatic grabs of localised Spanish/Catalan series names (inspired by #17).
+- Arr-friendly Torznab title normalisation (preserving `source_name` intact for AirDC++ downloads): strips collection/group prefixes (`[Ciclo ...] - `, `[MEGAPACK]`, leading saga numbers) and TV `{tmdb/tvdb}` tags, converts Spanish season markers (`T1`, `Temporada 1`, `6ª Temporada`) to `S01`–`S99`, normalises Spanish quality shorthands (`BR1080`, `BRM1080`, `BDrip1080p`, `WEBDL1080`, `m1080p`/`m2160p`, `BDRemux`/`UHDRemux` without resolution, `[4KHDR]`/`[1080]`) and appends `SPANISH` when Spanish is confirmed so Radarr/Sonarr language parsers and custom formats recognise it reliably.
+- Deep validation and sanitisation of messy DC++ TV season folders: detects multi-season packs (`S01-S09`, `Temp. 1 a 3`, `Las 5 Temp.`, `Serie Completa`), verifies suspicious explicit-season folders (subdirectories, ≥25 files or ≥80 GiB) replacing mixed seasons with selective bundles (`selected_files`) and suppressing mislabelled folders, descends 1 extra level into quality subfolders (`Temporada 11/1080p/`), supports `.ts`/`.webm`, combined episodes (`10X17x18`, `S01E01-E02`, `S00EP01`), numbered-only files inside explicit season folders, and non-contiguous Season `0` (`Specials`/`Especiales`).
+
+### Changed
+
+- Non-season video searches send `file_type="video"` and `min_size=50 MiB` (fixing the ignored `size_min` field), avoiding wasting per-user ADC result limits on `.nfo`/`.jpg`/`.srt` files.
+- Season folder inspection pre-filters wrong seasons, non-TV paths (`/Juegos/`, `/Comics/`, `/Musica/`, `/Peliculas/`, etc.), `Extras` and audio/OST folders before opening partial file lists, and uses canonical Sonarr technical tokens (`WEB-DL`, `H.264`, `H.265`, `DDP 5.1`, ≥80 % consensus, explicit resolution overriding `Master 4K`/`UHD`).
+- TV searches isolate cache keys by premiere year (`tv_first_air_year`) to prevent collisions between homonymous series (e.g. `Shogun 1980` vs `2024`), and skip non-Latin title variants when Latin-script titles are available.
+
+### Fixed
+
+- Prevented overly generic search roots and false positives on Spanish/English titles (`Si la vida te da mandarinas` truncating to `Si` and matching `Si es martes, es asesinato` via bare `es` in `_TITLE_BOUNDARY_RE`; `Perdidos en el espacio` via `en`; Korean variants searched before Spanish) (#18).
+- Rejected releases declaring conflicting `{tmdb/tvdb/imdb}` IDs, movie remakes/sequels on ID-only searches (resolving movie `year` automatically from TMDB), TV homonyms by premiere year (`One Piece 1999` vs `2023`, `Shogun 1980` vs `2024`) and yearless homonymous folders shared before the series/season air date (`air_dates` vs `published_at`) (#17, #18).
+- Added TMDB `/3/find/{tvdb_id}` and TVMaze `thetvdb` fallback when `imdb` returns 404 (fixing anime/TV ID-only lookups such as `Dragon Ball Z`), and dropped TVMaze non-ES (`country=None`) non-Latin AKAs.
+- Fixed availability counting (`users["count"]`), `_` tokenisation, numeric/apostrophe/acronym movie titles (`1917`, `300`, `Blade Runner 2049`, `Ocean's Eleven`, `E.T.`, `A.I.`, `La saga ...`, `Star Wars` Episodio IV), combined single-episode matching (`10X17x18`), and language inference not overwriting explicit English-only releases.
+- Improved Lidarr music search: cleans `/` in search terms (`AC/DC`), handles scene underscore FLACs and `CD`/`LP` prefixes, protects self-titled albums (`Metallica / Metallica`) from discography/tribute/cover false positives, and cleans `display_name` formatting.
+
 ## [2.1.0] - 2026-12-20
 
 ### Added

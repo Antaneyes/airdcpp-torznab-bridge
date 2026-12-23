@@ -14,9 +14,10 @@ An adapter that lets Radarr, Sonarr and (optionally) Lidarr search AirDC++ hubs 
 
 - Movie, episode and season searches through Torznab.
 - Optional album/artist searches for Lidarr (`MUSIC_ENABLED=true`).
-- Exact title/year matching with optional TMDB aliases.
+- Exact title/year and external ID (`tmdb`/`tvdb`/`imdb`) matching with TMDB, TVMaze and Sonarr SkyHook metadata.
+- Arr-friendly Torznab title, season (`T1`/`Temporada 1` → `S01`), quality and language normalisation while keeping the original hub name for AirDC++ downloads.
 - Spanish, English, dual and multi-language hints without guessing when metadata is absent.
-- Nested season detection and selective downloads when several seasons share one folder.
+- Deep season folder detection, messy/mixed-season sanitisation and selective downloads when several seasons share one folder.
 - Real AirDC++ dates, result sizes and availability.
 - qBittorrent API compatibility for Radarr/Sonarr queue tracking and imports.
 - Configurable categories for multiple Arr instances.
@@ -45,7 +46,7 @@ docker compose ps
 curl http://localhost:8001/health/ready
 ```
 
-The compose file uses `ghcr.io/antaneyes/airdcpp-torznab-bridge:latest`. Pin `BRIDGE_IMAGE_TAG=2.1.0` in `.env` for fully reproducible upgrades.
+The compose file uses `ghcr.io/antaneyes/airdcpp-torznab-bridge:latest`. Pin `BRIDGE_IMAGE_TAG=2.2.0` in `.env` for fully reproducible upgrades.
 
 If AirDC++ is another container on the same Docker network, set `AIRDCPP_URL=http://airdcpp:5600` and attach the bridge to that network. If AirDC++ publishes port 5600 on the Docker host, the default `http://host.docker.internal:5600` works with the included `extra_hosts` entry.
 
