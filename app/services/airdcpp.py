@@ -74,8 +74,10 @@ _EXTRAS_NAME_RE = re.compile(
     r"\b(?:extras?|bonus|featurettes?|making[ ._-]+of|behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes)\b",
     re.I,
 )
+_EXPLICIT_RESOLUTION_RE = re.compile(r"\b(m?2160p|m?1080p|1080i|m?720p|576p|480p)\b", re.I)
+_FALLBACK_RESOLUTION_RE = re.compile(r"\b(4khdr|4k|uhd)\b|\[(2160|1080|720)\]", re.I)
 _TECH_SUFFIX_EXTRACTORS = (
-    ("resolution", re.compile(r"\b(m?2160p|4k|uhd|m?1080p|1080i|m?720p|576p|480p)\b", re.I)),
+    ("resolution", _EXPLICIT_RESOLUTION_RE),
     (
         "source",
         re.compile(
@@ -558,8 +560,10 @@ class AirDCClient:
         norm = normalize_text(cleaned)
         if kind == "resolution":
             low = norm.removeprefix("m")
-            if low in {"4k", "uhd", "2160p"}:
+            if low in {"4k", "4khdr", "uhd", "2160", "2160p"}:
                 return "2160p", "2160p"
+            if low in {"1080", "720", "576", "480"}:
+                return f"{low}p", f"{low}p"
             return low, low
         if kind == "source":
             parts = cleaned.split()
@@ -621,6 +625,8 @@ class AirDCClient:
             counts: dict[str, tuple[int, str]] = {}
             for name in names:
                 match = pattern.search(name)
+                if not match and kind == "resolution":
+                    match = _FALLBACK_RESOLUTION_RE.search(name)
                 if not match:
                     continue
                 key, label = AirDCClient._format_tech_token(kind, match.group(0))
@@ -634,7 +640,11 @@ class AirDCClient:
                     chosen = best_label
             if not chosen:
                 for fb in fallbacks:
+                    # En resolución, una etiqueta explícita (1080p/720p) siempre prevalece sobre
+                    # "Master 4K" o "UHD" para no marcar un 1080p como 2160p.
                     fb_match = pattern.search(fb)
+                    if not fb_match and kind == "resolution":
+                        fb_match = _FALLBACK_RESOLUTION_RE.search(fb)
                     if fb_match:
                         _, chosen = AirDCClient._format_tech_token(kind, fb_match.group(0))
                         break
@@ -833,7 +843,10 @@ class AirDCClient:
             for _, eps in matching_regular:
                 covered.extend(eps)
             unique_eps = sorted(set(covered))
-            if (
+            if season == 0:
+                if len(unique_eps) < 1 or len(unique_eps) != len(covered):
+                    return None
+            elif (
                 len(unique_eps) < 2
                 or len(unique_eps) != len(covered)
                 or unique_eps != list(range(1, unique_eps[-1] + 1))

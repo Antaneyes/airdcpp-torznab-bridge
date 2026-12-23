@@ -1235,4 +1235,23 @@ async def test_messy_tv_folders_mixed_explicit_nested_quality_multiep_and_number
     )
     assert validated is not None
     assert len(validated[1]) == 3
+
+    # Resolución explícita 1080p prevalece sobre "Master 4K" (caso Dark)
+    suffix = client._common_technical_suffix(
+        [],
+        "Dark (2017) T1 [Master 4K-WEBRip 1080p x264 Dual AC3 5.1 Subs][GrupoHDS]",
+    )
+    assert "1080p" in suffix and "2160p" not in suffix
+
+    # Season 0 (Specials) permite episodios no contiguos (S00E01, S00E05)
+    specials = client._validate_season_videos(
+        [
+            {"name": "Breaking Bad S00E01.mkv", "size": 200, "tth": "SP1"},
+            {"name": "Breaking Bad S00E05.mkv", "size": 200, "tth": "SP5"},
+        ],
+        season=0,
+        explicit_target=True,
+    )
+    assert specials is not None
+    assert len(specials[0]) == 2
     await http.aclose()

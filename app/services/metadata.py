@@ -180,7 +180,9 @@ class MetadataClient:
                 "alternative_titles", {}
             ).get("results", [])
             titles.extend(
-                (v.get("title") or v.get("name")) for v in alternatives if v.get("iso_3166_1") in {None, "ES"}
+                (v.get("title") or v.get("name"))
+                for v in alternatives
+                if v.get("iso_3166_1") == "ES"
             )
             date_str = str(data.get("release_date") or data.get("first_air_date") or "")
             resolved_year = date_str[:4] if len(date_str) >= 4 and date_str[:4].isdigit() else None
@@ -227,7 +229,7 @@ class MetadataClient:
                 titles.extend(
                     a.get("name")
                     for a in aliases.json()
-                    if not a.get("country") or a.get("country", {}).get("code") == "ES"
+                    if (a.get("country") or {}).get("code") == "ES"
                 )
             return [t for t in titles if t], year, False
         except (httpx.HTTPError, KeyError, ValueError) as exc:

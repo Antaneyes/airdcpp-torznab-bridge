@@ -21,6 +21,56 @@ _BRACKETS_RE = re.compile(r"\[[^]]*]|\([^)]*\)")
 _CLEAN_WORDS_RE = re.compile(r"[\W_]+", flags=re.UNICODE)
 _TITLE_SPLIT_RE = re.compile(r"\s*(?::|–|—)\s*|\s+-\s+")
 _YEAR_FULL_RE = re.compile(r"(?:19|20)\d{2}")
+_LATIN_LETTER_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]")
+_SAGA_PREFIX_RE = re.compile(r"^(?:la\s+saga|the\s+\w+\s+saga)\s+", re.I)
+_APOSTROPHE_RE = re.compile(r"['’`]")
+_DOTTED_ACRONYM_RE = re.compile(r"(?<![A-Za-z0-9])(?:[A-Za-z]\.){2,}(?![A-Za-z0-9])")
+_LEADING_BRACKET_PREFIX_RE = re.compile(r"^(?:\s*\[[^\]]*\]\s*(?:[-–—.]+\s*)?)+")
+_LEADING_TRACK_NUM_RE = re.compile(r"^\s*\d{1,2}\s*[.)-]?\s+")
+_EXTERNAL_ID_TAG_RE = re.compile(r"\s*[\[{]\s*(?:tmdb|tvdb|imdb)(?:id)?\s*[-=:]\s*(?:tt\d+|\d+)\s*[\]}]", re.I)
+_ARR_SPANISH_TOKEN_RE = re.compile(r"\b(?:spanish|castellano|espa[nñ]ol)\b", re.I)
+_EXPLICIT_RES_RE = re.compile(r"\b(?:2160|1080|720|576|480)[pi]\b", re.I)
+_MOVIE_EDITION_BEFORE_YEAR_RE = re.compile(
+    r"\s*(?:"
+    r"\{edition-[^}]*\}"
+    r"|[\[(]\s*(?:vers(?:i[oó]n|\.)?\s*ext(?:endida|\.)?|ed(?:ici[oó]n|\.)?\s*ext(?:endida|\.)?"
+    r"|remasterizada\s+extendida[^)\]]*)\s*[\])]"
+    r"|\bvers(?:i[oó]n|\.)?\s+extendida\b"
+    r")\s*(?=[\[(]?(?:19|20)\d{2}[\])]?)",
+    re.I,
+)
+_TV_PRE_SEASON_JUNK_RE = re.compile(
+    r"^(?:"
+    r"(?:2160|1080|720|576|480)p?(?:\s+(?:hdr(?:10)?|dv|dovi|sdr|x264|x265|hevc))*"
+    r"|480[-–]57\dp"
+    r"|hd\s*720p|hd\s*1080p|fhd|uhd|4k|4khdr|hdr(?:10)?|dv|dovi|hd|sd"
+    r"|completa|complete|miniserie(?:\s+completa)?|serie\s+en\s+curso|pack|emi|a3p|dual|multi"
+    r"|x264|x265|h\.?264|h\.?265|hevc|avc|av1"
+    r"|(?:bdrip|bluray|web-?dl|webrip|microhd|mhd)(?:\s+\d{3,4}p)?"
+    r"|(?:19|20)\d{2}\s*[-–]\s*(?:(?:19|20)\d{2})?"
+    r")$",
+    re.I,
+)
+_TV_PRE_SEASON_DROP_RE = re.compile(
+    r"^(?:completa|complete|miniserie(?:\s+completa)?|serie\s+en\s+curso|pack|emi|hd|sd|480[-–]57\dp|(?:19|20)\d{2}\s*[-–].*)$",
+    re.I,
+)
+_TV_PRE_SEASON_TOKEN_RE = re.compile(r"(\[[^\]]*\]|\([^)]*\)|\b(?:2160p|1080p|720p|480[-–]57\dp)\b)")
+_QUALITY_NORMALIZERS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bBRM(2160|1080|720)p?\b", re.I), r"BluRay mHD \1p"),
+    (re.compile(r"\bBR(2160|1080|720)p?\b", re.I), r"BluRay \1p"),
+    (re.compile(r"\bBDrip(2160|1080|720)p?\b", re.I), r"BDRip \1p"),
+    (re.compile(r"\bWEBDL(2160|1080|720)p?\b", re.I), r"WEB-DL \1p"),
+    (re.compile(r"\bWEB\s+DL\b", re.I), "WEB-DL"),
+    (re.compile(r"\bm(2160|1080|720)p\b", re.I), r"mHD \1p"),
+    (re.compile(r"\b(2160|1080|720)px\b", re.I), r"\1p"),
+    (re.compile(r"\b(UHDRemux|UHD\s+Remux)\s+2160(?![pi\d])\b", re.I), r"\1 2160p"),
+    (re.compile(r"\[(2160|1080|720)\]"), r"[\1p]"),
+)
+_UHDREMUX_RE = re.compile(r"\bUHDRemux\b", re.I)
+_BDREMUX_RE = re.compile(r"\bBDRemux\b", re.I)
+_FOURK_HDR_RE = re.compile(r"\b4KHDR\b", re.I)
+_BRACKET_4K_RE = re.compile(r"\[4K\]", re.I)
 _EPISODE_SE_MULTI_RE = re.compile(
     r"\bs\s*0?(\d{1,2})\s*(?:ep?|e)\s*0?(\d{1,3})(?:\s*[-–—]?\s*(?:ep?|e)\s*0?(\d{1,3})|\s*-\s*0?(\d{1,3}))?\b",
     re.I,
@@ -111,10 +161,41 @@ def title_roots(titles: list[str], year: str | None = None) -> list[str]:
     return roots
 
 
+def has_latin_script(value: str) -> bool:
+    """Indica si el texto usa escritura latina o dígitos (evita buscar hebreo/CJK/cirílico)."""
+    return bool(_LATIN_LETTER_RE.search(value) or any(ch.isdigit() for ch in value))
+
+
+def collapse_punctuation_variants(value: str) -> list[str]:
+    """Devuelve variantes colapsando apóstrofos ('Ocean's'->'Oceans') y siglas ('E.T.'->'ET')."""
+    variants: list[str] = []
+    no_apos = _APOSTROPHE_RE.sub("", value)
+    if no_apos != value:
+        variants.append(no_apos)
+    collapsed_acronyms = _DOTTED_ACRONYM_RE.sub(lambda m: m.group(0).replace(".", ""), value)
+    if collapsed_acronyms != value:
+        variants.append(collapsed_acronyms)
+    if no_apos != value and collapsed_acronyms != value:
+        both = _DOTTED_ACRONYM_RE.sub(lambda m: m.group(0).replace(".", ""), no_apos)
+        variants.append(both)
+    saga_stripped = _SAGA_PREFIX_RE.sub("", value).strip()
+    if saga_stripped and saga_stripped != value:
+        variants.append(saga_stripped)
+    return list(dict.fromkeys(v for v in variants if v))
+
+
 def search_variants(titles: list[str], year: str | None = None) -> list[str]:
-    full_titles = [clean_search_pattern(title) for title in titles]
+    latin_titles = [t for t in titles if has_latin_script(t)]
+    effective_titles = latin_titles or titles
+    expanded_titles: list[str] = []
+    for title in effective_titles:
+        expanded_titles.append(title)
+        saga_stripped = _SAGA_PREFIX_RE.sub("", title).strip()
+        if saga_stripped and saga_stripped != title:
+            expanded_titles.append(saga_stripped)
+    full_titles = [clean_search_pattern(title) for title in expanded_titles]
     full_titles = list(dict.fromkeys(title for title in full_titles if title))
-    roots = title_roots(titles, year)
+    roots = title_roots(expanded_titles, year)
     if year:
         base = roots + full_titles
         candidates = [title if year in normalize_text(title).split() else f"{title} {year}" for title in base]
@@ -156,11 +237,128 @@ def search_variants(titles: list[str], year: str | None = None) -> list[str]:
 
 @lru_cache(maxsize=64)
 def season_pattern(season: int) -> re.Pattern[str]:
+    if season == 0:
+        return re.compile(
+            r"\b(?:(?:S|T|Temporada|Season|Staffel|Temp|Part|Pt)\s*[._-]?\s*0?0"
+            r"|0?0\s*[ªºa]?\s*(?:Temporada|Temp)|Specials?|Especiales)\b",
+            re.I,
+        )
     return re.compile(
         rf"\b(?:(?:S|T|Temporada|Season|Staffel|Temp|Part|Pt)\s*[._-]?\s*0?{season}"
         rf"|0?{season}\s*[ªºa]?\s*(?:Temporada|Temp))\b",
         re.I,
     )
+
+
+def format_arr_release_title(
+    name: str,
+    *,
+    item_type: str = "file",
+    media_type: str = "movie",
+    season: int | None = None,
+    episode: int | None = None,
+    year: str | None = None,
+    languages: list[str] | None = None,
+    titles: list[str] | None = None,
+    strip_tv_year: bool = False,
+) -> str:
+    """Normaliza un título del hub DC++ para que Radarr/Sonarr lo parseen sin fallos.
+
+    Conserva siempre las etiquetas de grupo/edición que usan los Custom Formats
+    (HDO, HDC, HDCity, GrupoHDS, HDSpain, Remux, VOSE, LAT, DV, HDR10, etc.).
+    """
+    ext = ""
+    stem = name.strip()
+    if item_type == "file" and "." in stem:
+        base, dot_ext = stem.rsplit(".", 1)
+        if dot_ext.lower() in {"mkv", "avi", "mp4", "m4v", "mov", "wmv", "mpg", "mpeg", "ts", "webm"}:
+            stem = base
+            ext = f".{dot_ext}"
+
+    # 1. Quitar prefijos [Ciclo ...] - , [MEGAPACK], [.HDG], [Dune 2024], etc.
+    stripped = _LEADING_BRACKET_PREFIX_RE.sub("", stem, count=1).strip()
+    if stripped and re.search(r"[^\W_]", stripped):
+        stem = stripped
+
+    # 2. En películas, quitar índices numéricos de saga al inicio ("01. Gladiator", "11. The Batman")
+    # solo si ninguno de los títulos reales empieza por dígito ("1917", "300", "2001").
+    if media_type == "movie":
+        title_starts_with_digit = any(re.match(r"^\s*\d", t or "") for t in (titles or ()))
+        if not title_starts_with_digit:
+            without_num = _LEADING_TRACK_NUM_RE.sub("", stem, count=1).strip()
+            if without_num and re.match(r"^[A-Za-zÀ-ÖØ-öø-ÿ]", without_num):
+                stem = without_num
+
+    # 3. Normalizar etiquetas técnicas españolas que Radarr/Sonarr degradan a WEBDL-720p/SDTV/480p.
+    for pattern, repl in _QUALITY_NORMALIZERS:
+        stem = pattern.sub(repl, stem)
+    if not _EXPLICIT_RES_RE.search(stem):
+        if _UHDREMUX_RE.search(stem):
+            stem = _UHDREMUX_RE.sub("UHDRemux 2160p", stem, count=1)
+        elif _BDREMUX_RE.search(stem):
+            stem = _BDREMUX_RE.sub("BDRemux 1080p", stem, count=1)
+        elif _FOURK_HDR_RE.search(stem):
+            stem = _FOURK_HDR_RE.sub("2160p HDR", stem, count=1)
+        elif _BRACKET_4K_RE.search(stem):
+            stem = _BRACKET_4K_RE.sub("[2160p]", stem, count=1)
+
+    # 4. Películas: mover edición antes del año hacia después y rescatar año si faltaba.
+    if media_type == "movie":
+        ed_match = _MOVIE_EDITION_BEFORE_YEAR_RE.search(stem)
+        if ed_match:
+            ed_text = ed_match.group(0).strip()
+            stem = (stem[: ed_match.start()] + " " + stem[ed_match.end() :]).strip()
+            stem = f"{stem} {ed_text}"
+        if year and not re.search(rf"\b{re.escape(year)}\b", stem):
+            stem = f"{stem} ({year})"
+
+    # 5. Series: limpiar {tmdb/tvdb} que rompen Sonarr, normalizar T1/Temporada 1 -> S01
+    # y recolocar tags técnicos que queden delante de Sxx.
+    if media_type == "tv":
+        stem = _EXTERNAL_ID_TAG_RE.sub("", stem).strip()
+        if season is not None and episode is None:
+            canonical_s = f"S{season:02d}"
+            s_re = season_pattern(season)
+            if not re.search(rf"\b{canonical_s}\b", stem):
+                stem = s_re.sub(canonical_s, stem, count=1)
+            stem = re.sub(rf"\s*[-–—]+\s*(?={canonical_s}\b)", " ", stem)
+            s_match = re.search(rf"\b{canonical_s}\b", stem)
+            if s_match:
+                prefix = stem[: s_match.start()].strip()
+                suffix = stem[s_match.end() :].strip()
+                moved_tags: list[str] = []
+
+                def _extract_pre_tag(match: re.Match[str]) -> str:
+                    raw_tok = match.group(0)
+                    inner = raw_tok[1:-1].strip() if raw_tok[0] in "[(" else raw_tok.strip()
+                    if _TV_PRE_SEASON_JUNK_RE.fullmatch(inner):
+                        if not _TV_PRE_SEASON_DROP_RE.fullmatch(inner):
+                            norm_inner = re.sub(r"^HD\s*(720p|1080p)$", r"\1", inner, flags=re.I)
+                            if norm_inner.lower() not in suffix.lower():
+                                moved_tags.append(norm_inner)
+                        return " "
+                    return raw_tok
+
+                cleaned_prefix = _TV_PRE_SEASON_TOKEN_RE.sub(_extract_pre_tag, prefix)
+                cleaned_prefix = re.sub(r"\[((?:19|20)\d{2})\]", r"(\1)", cleaned_prefix)
+                if strip_tv_year:
+                    cleaned_prefix = re.sub(r"\s*\((?:19|20)\d{2}\)\s*", " ", cleaned_prefix)
+                cleaned_prefix = " ".join(cleaned_prefix.split()).strip(" -._")
+                if cleaned_prefix:
+                    extra = " ".join(moved_tags)
+                    parts = [cleaned_prefix, canonical_s]
+                    if suffix:
+                        parts.append(suffix)
+                    if extra:
+                        parts.append(extra)
+                    stem = " ".join(parts)
+
+    # 6. Visibilidad explícita de idioma español para el CF 'Idioma - Español' de Radarr/Sonarr.
+    if languages and "Spanish" in languages and not _ARR_SPANISH_TOKEN_RE.search(stem):
+        stem = f"{stem} SPANISH"
+
+    stem = " ".join(stem.split())
+    return f"{stem}{ext}"
 
 
 def is_multi_season_name(value: str) -> bool:

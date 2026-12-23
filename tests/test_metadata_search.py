@@ -593,3 +593,206 @@ async def test_tv_query_with_year_does_not_require_year_in_release_name():
     )
     results = await service.search("Shogun 2024", "5000", None, None, None, 1, None)
     assert [r.release_id for r in results] == ["new"]
+
+
+async def test_tvmaze_ignores_null_country_non_latin_akas_and_search_variants_skips_non_latin():
+    from app.utils.text import search_variants
+
+    def handler(request: httpx.Request):
+        if request.url.path == "/lookup/shows":
+            return httpx.Response(200, json={"id": 169, "name": "Breaking Bad", "premiered": "2008-01-20"})
+        if request.url.path == "/shows/169/akas":
+            return httpx.Response(
+                200,
+                json=[
+                    {"name": "שובר שורות", "country": None},
+                    {"name": "Breaking Bad", "country": {"code": "ES"}},
+                ],
+            )
+        return httpx.Response(404)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = MetadataClient(http)
+    md = await client.details(None, imdb_id="tt0903747", tvdb_id="81189", media_type="tv")
+    assert "שובר שורות" not in md.titles
+    assert search_variants(["One Piece", "ワンピース", "שובר שורות"]) == ["One Piece"]
+    await http.aclose()
+
+
+def test_round3_filters_apostrophe_acronyms_retitle_tv_year_and_double_episode():
+    gib = 1024**3
+
+    # Apóstrofo colapsado: "Ocean's Eleven" -> acepta "Oceans Eleven"
+    oceans = [SearchResult(release_id="oc1", name="Oceans Eleven. Hagan juego (2001).mkv", size=3 * gib, tth="O1")]
+    assert [
+        r.release_id
+        for r in SearchService._filter_and_rank(
+            oceans, ["Ocean's Eleven. Hagan juego", "Ocean's Eleven"], "2001", None, None, "movie"
+        )
+    ] == ["oc1"]
+
+    # Siglas con puntos: "E.T." / "A.I." -> acepta "ET" / "AI"
+    acronyms = [
+        SearchResult(release_id="et1", name="ET El Extraterrestre DTS-HD 7.1 1982.mkv", size=20 * gib, tth="E1"),
+    ]
+    assert [
+        r.release_id
+        for r in SearchService._filter_and_rank(acronyms, ["E.T., el extraterrestre"], "1982", None, None, "movie")
+    ] == ["et1"]
+
+    # Star Wars (1977) Episodio IV + bypass por [tmdb=11] y unión de alias
+    sw_items = [
+        SearchResult(
+            release_id="sw_id",
+            name="La guerra de las galaxias Episodio IV (1977) [tmdb=11] 1080p.mkv",
+            size=14 * gib,
+            tth="S1",
+        ),
+        SearchResult(
+            release_id="sw_full",
+            name="La guerra de las galaxias. Episodio IV - Una nueva esperanza (1977) [4K UHDRip 2160p].mkv",
+            size=31 * gib,
+            tth="S2",
+        ),
+    ]
+    sw_kept = SearchService._filter_and_rank(
+        sw_items,
+        ["La guerra de las galaxias", "Star Wars", "Star Wars: Episodio IV – Una nueva esperanza"],
+        "1977",
+        None,
+        None,
+        "movie",
+        expected_ids={"tmdb": "11"},
+    )
+    assert {r.release_id for r in sw_kept} == {"sw_id", "sw_full"}
+
+    # Prefijo "La saga Crepúsculo" -> acepta "Crepusculo Amanecer Parte 1 (2011)"
+    twilight = [
+        SearchResult(
+            release_id="tw1",
+            name="Crepusculo Amanecer Parte 1 (2011) [BDremux 1080p].mkv",
+            size=26 * gib,
+            tth="T1",
+        )
+    ]
+    assert [
+        r.release_id
+        for r in SearchService._filter_and_rank(
+            twilight, ["La saga Crepúsculo: Amanecer - Parte 1"], "2011", None, None, "movie"
+        )
+    ] == ["tw1"]
+
+    # TV year collision: One Piece (1999) rechaza One Piece (2023) S01
+    one_piece = [
+        SearchResult(release_id="op1999", name="One Piece (1999) S01 1080p", size=3 * gib, item_type="bundle"),
+        SearchResult(
+            release_id="op2023", name="One Piece (2023) S01 [NF WEB-DL]", size=22 * gib, item_type="directory"
+        ),
+    ]
+    assert [
+        r.release_id
+        for r in SearchService._filter_and_rank(
+            one_piece, ["One Piece"], None, 1, None, "tv", tv_first_air_year="1999"
+        )
+    ] == ["op1999"]
+
+    # Episodios combinados: Friends 10X17x18 coincide buscando S10E18
+    friends_ep = [
+        SearchResult(
+            release_id="fr18",
+            name="Friends 10X17x18 El ultimo [1080p x265].mkv",
+            size=1 * gib,
+            tth="F1",
+        )
+    ]
+    assert [
+        r.release_id for r in SearchService._filter_and_rank(friends_ep, ["Friends"], None, 10, 18, "tv")
+    ] == ["fr18"]
+
+    # Una subcarpeta genérica "Season 1" no debe colarse por tener [tvdb=...] solo en source_path
+    bare_season = [
+        SearchResult(
+            release_id="bare_s1",
+            name="Season 1",
+            size=36 * gib,
+            item_type="directory",
+            source_path="/Series/Cómo conocí a vuestra madre (2005) [tvdb=75760]/Season 1/",
+        )
+    ]
+    assert (
+        SearchService._filter_and_rank(
+            bare_season, ["Cómo conocí a vuestra madre"], None, 1, None, "tv", expected_ids={"tvdb": "75760"}
+        )
+        == []
+    )
+
+
+def test_format_arr_release_title_normalizes_movies_tv_qualities_and_spanish():
+    from app.utils.text import format_arr_release_title
+
+    # Película con prefijo [Ciclo], BDremux sin resolución y sin SPANISH explícito
+    t1 = format_arr_release_title(
+        "[Ciclo Keanu Reeves] - Matrix (1999) [BDremux][DTS DUAL][GrupoHDS].mkv",
+        item_type="file",
+        media_type="movie",
+        year="1999",
+        languages=["Spanish"],
+        titles=["Matrix"],
+    )
+    assert t1 == "Matrix (1999) [BDRemux 1080p][DTS DUAL][GrupoHDS] SPANISH.mkv"
+
+    # Película con m2160p, BRM1080 y número de saga al principio (pero 1917 se respeta)
+    t2 = format_arr_release_title(
+        "03. Dune Parte Dos (2024) BRM1080.mkv",
+        item_type="file",
+        media_type="movie",
+        year="2024",
+        languages=["Spanish"],
+        titles=["Dune: Parte dos"],
+    )
+    assert t2 == "Dune Parte Dos (2024) BluRay mHD 1080p SPANISH.mkv"
+
+    t_num = format_arr_release_title(
+        "1917 (2019) [m2160p, x265].mkv",
+        item_type="file",
+        media_type="movie",
+        year="2019",
+        languages=["Spanish"],
+        titles=["1917"],
+    )
+    assert t_num == "1917 (2019) [mHD 2160p, x265] SPANISH.mkv"
+
+    # Serie española con [MEGAPACK], T1, {tmdb-...} y año de alias español
+    t3 = format_arr_release_title(
+        "[MEGAPACK] Cómo conocí a vuestra madre (2005) {tmdb-1100} - T1 [WEB-DL 1080p x264 Dual][GrupoHDS]",
+        item_type="directory",
+        media_type="tv",
+        season=1,
+        languages=["Spanish"],
+        titles=["Cómo conocí a vuestra madre"],
+        strip_tv_year=True,
+    )
+    assert t3 == "Cómo conocí a vuestra madre S01 [WEB-DL 1080p x264 Dual][GrupoHDS] SPANISH"
+
+    # Serie 4K con [2024] [4KHDR] delante de S01 y ONE PIECE (2023) {tvdb-...}
+    t4 = format_arr_release_title(
+        "Fallout [2024] [4KHDR] S01",
+        item_type="bundle",
+        media_type="tv",
+        season=1,
+        languages=[],
+        titles=["Fallout"],
+        strip_tv_year=False,
+    )
+    assert t4 == "Fallout (2024) S01 2160p HDR"
+
+    t5 = format_arr_release_title(
+        "ONE PIECE (2023) {tvdb-392276} S01 2160p WEB-DL EAC3 5.1 x265 SPANISH",
+        item_type="bundle",
+        media_type="tv",
+        season=1,
+        languages=["Spanish"],
+        titles=["ONE PIECE"],
+        strip_tv_year=False,
+    )
+    assert t5 == "ONE PIECE (2023) S01 2160p WEB-DL EAC3 5.1 x265 SPANISH"

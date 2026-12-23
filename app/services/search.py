@@ -8,8 +8,12 @@ from app.services.cache import AsyncTTLCache
 from app.services.database import Repository
 from app.services.metadata import MediaMetadata, MetadataClient
 from app.utils.text import (
+    SEASON_RE,
     clean_search_pattern,
+    collapse_punctuation_variants,
     detect_languages,
+    episode_markers,
+    format_arr_release_title,
     normalize_text,
     search_variants,
     strip_diacritics,
@@ -36,9 +40,9 @@ _BLOCK_OPENERS = ("(", "[", "{")
 _TITLE_BOUNDARY_RE = re.compile(
     r"^(?:"
     r"(?:19|20)\d{2}"
-    r"|s\d{1,2}(?:e\d{1,3})?"
+    r"|s\d{1,2}(?:ep?\d{1,3})*"
     r"|t\d{1,2}"
-    r"|\d{1,2}x\d{1,3}"
+    r"|\d{1,2}x\d{1,3}(?:x\d{1,3})*"
     r"|temporada|season|staffel|temp|part|pt|ep|cap|capitulo|miniserie"
     r"|2160p|1080p|1080i|720p|576p|480p|m2160p|m1080p|m720p|microhd|bdremux|uhdremux|uhdrip|4k|uhd|hd|sd|hdr|hdr10|dv|dovi|sdr|10bits?"
     r"|web|webdl|webrip|bluray|bdrip|brrip|dvdrip|hdtv|hdrip|remux|repack|proper|remastered|remasterizada"
@@ -139,7 +143,7 @@ class SearchService:
             )
         )
         folder_filter = (
-            self._season_folder_filter(titles, tv_first_air_year, expected_ids)
+            self._season_folder_filter(titles, tv_first_air_year, expected_ids, season)
             if season is not None and episode is None
             else None
         )
@@ -190,6 +194,7 @@ class SearchService:
             filtered_results = [entry[2] for entry in ranked_entries]
             results = self._deduplicate_file_directories(filtered_results)
             self._infer_languages(results, metadata)
+            self._normalize_arr_titles(results, metadata, media_type, year, season, episode)
             logger.info(
                 "Deduplicacion semantica: entrada=%d salida=%d eliminados=%d",
                 len(filtered_results),
@@ -243,7 +248,11 @@ class SearchService:
 
     @staticmethod
     def _build_phrases(titles: list[str], year: str | None) -> tuple[list[str], list[tuple[list[str], bool]]]:
-        raw_aliases = [normalize_text(clean_search_pattern(title)) for title in titles]
+        expanded_titles: list[str] = []
+        for title in titles:
+            expanded_titles.append(title)
+            expanded_titles.extend(collapse_punctuation_variants(title))
+        raw_aliases = [normalize_text(clean_search_pattern(title)) for title in expanded_titles]
         full_aliases: list[str] = []
         for alias in raw_aliases:
             if not alias:
@@ -267,14 +276,34 @@ class SearchService:
                     expanded_full.append(" ".join(variant_tokens))
         full_aliases = list(dict.fromkeys(expanded_full))
         full_aliases_set = set(full_aliases)
-        root_aliases = [normalize_text(root) for root in title_roots(titles, year)]
+        root_aliases = [normalize_text(root) for root in title_roots(expanded_titles, year)]
         root_aliases = [alias for alias in root_aliases if alias and alias not in full_aliases_set]
         phrases = [(alias.split(), True) for alias in full_aliases] + [(alias.split(), False) for alias in root_aliases]
         return full_aliases, phrases
 
     @staticmethod
+    def _tv_year_conflicts(name: str, tv_first_air_year: str | None, season: int | None) -> bool:
+        if not tv_first_air_year or not tv_first_air_year.isdigit():
+            return False
+        first_year = int(tv_first_air_year)
+        season_match = SEASON_RE.search(name)
+        season_pos = season_match.start() if season_match else len(name)
+        for y_match in _BRACKETED_YEAR_RE.finditer(name):
+            found_year = int(y_match.group(1))
+            if found_year < first_year - 1:
+                return True
+            # Si (YYYY) va antes de la temporada (o buscamos T1), es año de estreno de la serie:
+            # rechaza remakes/live-action posteriores (p. ej. "One Piece (2023)" para anime de 1999).
+            if (season == 1 or y_match.start() < season_pos) and found_year > first_year + 2:
+                return True
+        return False
+
+    @staticmethod
     def _season_folder_filter(
-        titles: list[str], tv_first_air_year: str | None, expected_ids: dict[str, str]
+        titles: list[str],
+        tv_first_air_year: str | None,
+        expected_ids: dict[str, str],
+        season: int | None = None,
     ):
         _, phrases = SearchService._build_phrases(titles, None)
 
@@ -284,11 +313,8 @@ class SearchService:
             conflict, _ = SearchService._check_external_ids(f"{name} {path}", expected_ids)
             if conflict:
                 return False
-            if tv_first_air_year and tv_first_air_year.isdigit():
-                first_year = int(tv_first_air_year)
-                for y_match in _BRACKETED_YEAR_RE.finditer(name):
-                    if int(y_match.group(1)) < first_year - 1:
-                        return False
+            if SearchService._tv_year_conflicts(name, tv_first_air_year, season):
+                return False
             candidate = SearchService._strip_leading_bracket_prefix(strip_diacritics(name).lower())
             spans = [(m.group(0), m.start(), m.end()) for m in _WORD_SPAN_RE.finditer(candidate)]
             words = [s[0] for s in spans]
@@ -349,6 +375,7 @@ class SearchService:
         expected_ids: dict[str, str] | None = None,
     ) -> list[tuple[int, str, SearchResult]]:
         full_aliases, phrases = SearchService._build_phrases(titles, year)
+        alias_vocab = frozenset(tok for alias in full_aliases for tok in alias.split())
         _sequel_words = frozenset({"ii", "iii", "iv", "v", "vi", "two", "dos", "three", "tres"})
         title_has_sequel_num = any(
             (tok.isdigit() and 2 <= int(tok) <= 20) or tok in _sequel_words
@@ -470,17 +497,35 @@ class SearchService:
                             best_position = index
                         if is_full:
                             has_full_match = True
+            if not has_boundary_match and id_matched and best_any_position is not None and best_any_position <= 1:
+                # Si el lanzamiento declara explícitamente el mismo {tmdb/tvdb/imdb} pedido
+                # y empieza por el título, toleramos subtítulos/ediciones ("Episodio IV" con [tmdb=11]).
+                has_boundary_match = True
+                best_position = best_any_position
+                incompatible_number = False
             if (
                 not has_boundary_match
                 and media_type == "movie"
                 and year
                 and year in full_words
-                and len(full_aliases) == 1
+                and best_any_position is not None
+                and best_any_position <= 1
             ):
-                # Sin alias localizado (p. ej. sin TMDB_API_KEY), permitimos subtítulos
-                # traducidos si la raíz del título está al principio y coincide el año.
-                has_boundary_match = best_any_position is not None and best_any_position <= 1
-                best_position = best_any_position
+                if len(full_aliases) == 1:
+                    # Sin alias localizado (p. ej. sin TMDB_API_KEY), permitimos subtítulos
+                    # traducidos si la raíz del título está al principio y coincide el año.
+                    has_boundary_match = True
+                    best_position = best_any_position
+                else:
+                    # Combinación de título + subtítulo presente en los alias de la misma película
+                    # (p. ej. "La guerra de las galaxias. Episodio IV - Una nueva esperanza (1977)").
+                    year_idx = next((i for i, w in enumerate(words) if w == year), None)
+                    if year_idx is not None and year_idx > best_any_position:
+                        title_span = words[best_any_position:year_idx]
+                        if all(tok in alias_vocab or _TITLE_BOUNDARY_RE.fullmatch(tok) for tok in title_span):
+                            has_boundary_match = True
+                            best_position = best_any_position
+                            incompatible_number = False
             # Los títulos deben aparecer como palabras completas al principio (tras quitar
             # prefijos [Grupo/Ciclo]) y cerrados por bloque (...)/[...], año o etiqueta técnica.
             if not has_boundary_match or best_position is None or best_position > 1:
@@ -494,17 +539,17 @@ class SearchService:
                 if not year_ok:
                     rejected["year"] += 1
                     continue
-            if tv_first_air_year and tv_first_air_year.isdigit():
-                first_year = int(tv_first_air_year)
-                if any(int(m.group(1)) < first_year - 1 for m in _BRACKETED_YEAR_RE.finditer(result.name)):
-                    rejected["year"] += 1
-                    continue
+            if SearchService._tv_year_conflicts(result.name, tv_first_air_year, season):
+                rejected["year"] += 1
+                continue
             if incompatible_number:
                 rejected["sequel"] += 1
                 continue
-            if episode_patterns:
+            if season is not None and episode is not None:
+                markers = episode_markers(result.name)
                 compact = "".join(full_words)
-                if not any(pattern in compact for pattern in episode_patterns):
+                ep_ok = (season, episode) in markers or any(pattern in compact for pattern in episode_patterns)
+                if not ep_ok:
                     rejected["episode"] += 1
                     continue
             score = 100 - best_position * 10
@@ -644,3 +689,46 @@ class SearchService:
             if not languages and metadata.original_language == "es":
                 languages.append("Spanish")
             result.languages = languages
+
+    @staticmethod
+    def _normalize_arr_titles(
+        results: list[SearchResult],
+        metadata: MediaMetadata,
+        media_type: str,
+        year: str | None,
+        season: int | None,
+        episode: int | None,
+    ) -> None:
+        localized = normalize_text(metadata.localized_title or "")
+        original = normalize_text(metadata.original_title or "")
+        localized_is_distinct = bool(localized and original and localized != original)
+        localized_words = localized.split()
+        localized_len = len(localized_words)
+
+        for result in results:
+            if result.source_name is None:
+                result.source_name = result.name
+            strip_tv_year = False
+            if media_type == "tv" and season is not None and episode is None:
+                # Sonarr quita (YYYY) en títulos primarios en inglés, pero falla al emparejar
+                # alias españoles con año ("Cómo conocí a vuestra madre (2005)", "Aquí no hay quien viva (2003)").
+                if metadata.original_language == "es":
+                    strip_tv_year = True
+                elif localized_is_distinct:
+                    words = normalize_text(SearchService._strip_leading_bracket_prefix(result.name)).split()
+                    if any(
+                        words[i : i + localized_len] == localized_words
+                        for i in range(min(2, len(words) - localized_len + 1))
+                    ):
+                        strip_tv_year = True
+            result.name = format_arr_release_title(
+                result.name,
+                item_type=result.item_type,
+                media_type=media_type,
+                season=season,
+                episode=episode,
+                year=year,
+                languages=result.languages,
+                titles=metadata.titles,
+                strip_tv_year=strip_tv_year,
+            )

@@ -207,10 +207,65 @@ En una segunda fase se analizaron los logs reales de Sonarr y Radarr (para ver l
 
 ---
 
-## 7. Validación técnica y posibles líneas futuras
+## 7. Ronda 3: Auditoría a 3 bandas (`DC crudo → Bridge vivo → Parser real de Radarr/Sonarr`)
 
-- **Tests unitarios:** `77 passed` (cobertura de regresión para Ronda 1 y Ronda 2).
+Tras desplegar la Ronda 2 en Docker, lanzamos dos nuevas baterías sobre el hub real:
+1. **20 casos de estrés** (apóstrofos, siglas con puntos, retitulados, números romanos, títulos de 2 letras/numéricos, episodios dobles, `S00` especiales, colisiones anime vs. live-action).
+2. **Auditoría a 3 bandas con 12 títulos reales sacados de las bibliotecas locales de `radarr`, `radarr-4k`, `sonarr` y `sonarr-4k`**: comparando **resultados crudos en AirDC++** → **XML Torznab real del bridge (`:8000`)** → **parseo real mediante `/api/v3/parse`** en las 4 instancias `*arr` (comprobando emparejamiento de película/serie, temporada completa, calidad —incluidas las calidades `-mHD` de los forks—, idioma y disparo de Custom Formats como `Idioma - Español`, `HDO HDC`, `HDS` y `noremux`).
+
+### 7.1. Hallazgos críticos descubiertos con el parser real de Radarr y Sonarr
+
+1. **Radarr y Sonarr ignoran `<torznab:attr name="language">` y solo detectan el idioma desde `<title>`:**
+   - Aunque el bridge detectaba `Spanish` en >95 % de los lanzamientos españoles (`[spa, eng]`, `[ESP-ENG]`, `[Dual]`, `AC3(es,en)`, `DTS ES`), Radarr devolvía `langs=['Unknown']` o solo `['English']`: en 5 películas reales solo **9 de 111 lanzamientos (8 %)** disparaban el Custom Format `Idioma - Español`.
+   - Añadiendo `SPANISH` al título Torznab cuando el bridge confirma español (y no está ya explícito como `Spanish`/`Castellano`/`Español`, sin tocar nunca lanzamientos declarados solo en inglés), el CF `Idioma - Español` pasa a dispararse de forma consistente.
+2. **100 % de las carpetas españolas con `T1`/`T6`/`Temporada 3` fallaban por completo en Sonarr (`parsedEpisodeInfo = None`):**
+   - Sonarr no reconoce `T1`, `T6`, `Temporada 3`, `6ª Temporada` ni `[MEGAPACK]` al principio. Normalizar a `S01`/`S06`/`S03` y retirar prefijos de grupo/colección (`[MEGAPACK]`, `[.HDG]`, `[Ciclo ...] - `, índices `01. `/`11. `) eleva el parseo a 100 %.
+3. **Etiquetas `{tmdb-...}` / `{tvdb-...}` y `(YYYY)` en alias españoles rompían el emparejamiento de Sonarr:**
+   - `Cómo conocí a vuestra madre (2005) {tmdb-1100} S01` → **0/6** emparejamientos en Sonarr; `Aquí no hay quien viva (2003) {tmdb-2282} S03` → solo **3/12**; `ONE PIECE (2023) {tvdb-392276} S01` → `series=None`.
+   - Sonarr quita `(YYYY)` en títulos primarios en inglés, pero falla al buscar alias españoles con año y siempre falla si `{tmdb/tvdb}` queda delante de `Sxx` (los IDs ya viajan en `<torznab:attr>`).
+4. **Etiquetas de calidad españolas degradadas a `WEBDL-720p`, `SDTV`, `WEBDL-480p` o `Unknown` (18 fallos en 12 títulos reales):**
+   - `BR1080`/`BR1080p` → `WEBDL-720p` (normalizado a `BluRay 1080p` → `Bluray-1080p`).
+   - `BRM1080` → `WEBDL-720p` (normalizado a `BluRay mHD 1080p` → `Bluray-1080p-mHD`).
+   - `BDrip1080p` → `SDTV` (normalizado a `BDRip 1080p` → `Bluray-1080p`).
+   - `m1080p` / `m2160p` / `WEB DL m1080p` → `SDTV` / `WEBDL-720p` / `WEBDL-480p` / `Bluray-480p` (normalizado a `mHD 1080p` / `mHD 2160p` / `WEB-DL` → `WEBDL-1080p-mHD`, `WEBDL-2160p-mHD`, `Bluray-1080p-mHD`).
+   - `BDremux` / `UHDRemux` sin resolución (`p`) o `UHDRemux 2160` → `WEBDL-720p` (normalizado a `BDRemux 1080p` / `UHDRemux 2160p` → `Remux-1080p` / `Remux-2160p`).
+   - `[4KHDR]` / `[1080]` delante de `Sxx` → `Unknown` (normalizado y movido detrás de `Sxx` → `2160p HDR` / `1080p`).
+   - Todas las etiquetas de grupos/CF (`[HDO]`, `[HDC]`, `[HDCity]`, `[GrupoHDS]`, `[HDSpain]`, `Remux`, `VOSE`, `LAT`) y `result.source_name` (identidad real para AirDC++) se conservan intactas.
+5. **Bugs adicionales cazados y corregidos en la batería de 20 casos:**
+   - **Resolución `Master 4K` sobre `1080p`**: `Dark (2017) T1 [Master 4K-WEBRip 1080p]` se marcaba como **`2160p`**; ahora cualquier resolución explícita (`1080p`/`720p`) prevalece siempre sobre `4K`/`UHD`.
+   - **Títulos no latinos de TVMaze**: `Breaking Bad` recibía el AKA en **hebreo** (`שובר שורות`) porque TVMaze devolvía `country=None`, desperdiciando ~35 s en dos búsquedas vacías (`64,1 s → 14,3 s`). Ahora solo se aceptan AKAs `ES` y `search_variants` omite scripts no latinos si existen títulos latinos.
+   - **Especiales (`season=0`)**: `season_pattern(0)` ahora reconoce `Specials`/`Especiales` y `_validate_season_videos` permite episodios no contiguos en `S00`.
+   - **Colisión de años en series homónimas**: `One Piece` anime (`1999`) aceptaba `One Piece (2023) S01` live-action porque solo se comprobaba límite inferior de año; ahora se rechazan años de estreno `> first_year + 2` antes del marcador de temporada o en `S01`.
+   - **Apóstrofos, siglas, retitulados y `La saga ...`**: colapso de apóstrofos (`Ocean's` ↔ `Oceans`), siglas con puntos (`E.T.` ↔ `ET`, `A.I.` ↔ `AI`), prefijo `La saga ` (`Crepúsculo`), tolerancia por unión de alias + bypass cuando coincide `{tmdb/tvdb/imdb}` con título presente (recupera los 10 lanzamientos perdidos de `La guerra de las galaxias Episodio IV (1977)` sin colar subcarpetas genéricas `Season 1`).
+   - **Episodios combinados en búsqueda de episodio suelto**: `_filter_and_score` usa `episode_markers()` (soporta `10X17x18`, `S01E01-E02`, `S01EP01`) y `_TITLE_BOUNDARY_RE` acepta `10x17x18`.
+
+### 7.2. Verificación en vivo antes vs. después (Ronda 3 — Bridge Docker + parsers reales de `*arr`)
+
+| Caso real (`*arr` destino) | Antes (Ronda 2) | Después (Ronda 3 en vivo) |
+|---|---|---|
+| `How I Met Your Mother` S01 (`sonarr`) | match **0/6**, fail=1, q_bad=1, es=4/6 | match **6/6** *(tras blindar `Season 1`)*, fail=0, **q_bad=0**, **es=6/6** |
+| `Aquí no hay quien viva` S03 (`sonarr-4k`) | match **3/12**, fail=1, q_bad=1, es=4/12 | match **12/12 (100 %)**, fail=0, **q_bad=0**, **es=12/12** |
+| `Better Call Saul` S06 (`sonarr`) | match **8/9**, fail=1, q_bad=1 | match **9/9 (100 %)**, fail=0, **q_bad=0** |
+| `Fallout (2024)` S01 (`sonarr-4k`) | match 12/12, q_bad=1 (`[4KHDR]`), es=7/12 | match **12/12**, **q_bad=0**, **es=8/12** (`[HDO]` gana `Idioma - Español`) |
+| `One Piece` anime S01 (`sonarr`) | 11 resultados (**3 eran live-action 2023**) | **8/8 anime puro** (**0 fugas de 2023**), **es=8/8**, **q_bad=0** |
+| `Dark` S01 (`sonarr`) | `[Master 4K-WEBRip 1080p]` salía como **2160p** | **11/11** (`1080p`/`720p` reales, **0 falsos 2160p**), **q_bad=0** |
+| `Breaking Bad` S00 (`sonarr`) | **64,13 s** (buscando hebreo `שובר שורות`) | **14,30 s** (4,5× más rápido, sin variantes no latinas) |
+| `La guerra de las galaxias` (1977) (`radarr`) | 9 resultados (11 `Episodio IV` rechazados) | **19/19 (100 %)**, **es=19/19**, **q_bad=0** (`WEBDL-1080p-mHD` correcto) |
+| `Gladiator` (2000) (`radarr`) | match 22/28, **es=1/28**, q_bad=1 | match **26/27 (96 %)**, **es=17/27**, **q_bad=0** |
+| `The Batman` (2022) (`radarr`) | match 22/24, **es=1/24**, q_bad=3 | match **23/23 (100 %)**, **es=10/23**, **q_bad=0** |
+| `Dune: Parte dos` (2024) (`radarr-4k`) | match 28/30, **es=4/30**, **q_bad=6** | match **27/29**, **es=26/29 (90 %)**, **q_bad=0** |
+| `Amanecer - Parte 1` (2011) (`radarr`) | match 9/9, **es=1/9** | match **9/9 (100 %)**, **es=9/9 (100 %)**, **q_bad=0** |
+| `Good Time` (2017, pendiente en `radarr-4k`) | 6 falsos positivos en DC crudo → **0** en bridge | Confirmado: la película no está en el hub, **0 falsos positivos** |
+
+**Resumen global en vivo:** de **18** calidades mal clasificadas y **5** fallos totales de parseo en `*arr` a **0** calidades mal clasificadas y **0** fallos de parseo; detección real de `Idioma - Español` en películas multiplicada por **>10×** (del ~8 % al ~85 % de las películas con señal en español).
+
+---
+
+## 8. Validación técnica y posibles líneas futuras
+
+- **Tests unitarios:** `80 passed` (cobertura de regresión para Rondas 1, 2 y 3).
 - **Calidad estática:** `ruff check app tests` limpio y `pyright` con `0 errors, 0 warnings`.
+- **Despliegue verificado:** imagen local `ghcr.io/antaneyes/airdcpp-torznab-bridge:dev-search-tuning` desplegada y probada en `airdcpp-bridge` (`/health/live`, `/health/ready`, 0 listas parciales abiertas al terminar).
 - **Ideas futuras detectadas durante la investigación:**
   - Inspección opcional de subcarpetas `CD1`/`CD2` en `MusicSearchService` cuando un álbum multidisco no tiene archivos de audio en su raíz.
   - Detección opcional de idiomas adicionales (`French`, `Japanese`, `German`, `Italian`, `Korean`) en `detect_languages` cuando aparezcan explícitos en etiquetas tipo `(es,fr)` o `(es,jp)`.
