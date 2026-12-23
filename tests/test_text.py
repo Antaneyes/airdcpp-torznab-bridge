@@ -73,3 +73,12 @@ def test_normalization_and_variants():
     assert episode_markers("Show.S01E01-E03.1080p.mkv") == [(1, 1), (1, 2), (1, 3)]
     assert episode_markers("Breaking Bad S00EP01 Especial.mp4") == [(0, 1)]
     assert search_variants(["Shogun 2024"], None)[0] == "Shogun"
+    # Issue #18: nunca truncar frases españolas/inglesas a raíces genéricas ("Si", "Como", "Cuando", "When")
+    assert title_roots(["Si la vida te da mandarinas"]) == ["Si la vida te da mandarinas"]
+    assert title_roots(["Como el perro y el gato"]) == ["Como el perro y el gato"]
+    assert title_roots(["Cuando el destino nos alcance"]) == ["Cuando el destino nos alcance"]
+    assert title_roots(["When the Camellia Blooms"]) == ["When the Camellia Blooms"]
+    assert search_variants(["Si la vida te da mandarinas", "폭싹 속았수다", "When Life Gives You Tangerines"]) == [
+        "Si la vida te da mandarinas",
+        "When Life Gives You Tangerines",
+    ]

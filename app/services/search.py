@@ -1,5 +1,6 @@
 import logging
 import re
+from datetime import UTC, datetime
 
 from app.config import Settings
 from app.models import SearchResult
@@ -24,6 +25,7 @@ VIDEO_EXTENSIONS = (".mkv", ".avi", ".mp4", ".m4v", ".mov", ".wmv", ".mpg", ".mp
 MIN_VIDEO_SIZE = 50 * 1024 * 1024
 MIN_MOVIE_DIRECTORY_SIZE = 300 * 1024 * 1024
 MIN_SEASON_DIRECTORY_SIZE = 200 * 1024 * 1024
+_AIR_DATE_MARGIN_SECONDS = 30 * 24 * 3600
 _YEAR_IN_QUERY_RE = re.compile(r"(?:\s|\()(\d{4})(?:\)|$)")
 _YEAR_TOKEN_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 _BRACKETED_YEAR_RE = re.compile(r"[\[(]((?:19|20)\d{2})[\])]")
@@ -46,11 +48,10 @@ _TITLE_BOUNDARY_RE = re.compile(
     r"|temporada|season|staffel|temp|part|pt|ep|cap|capitulo|miniserie"
     r"|2160p|1080p|1080i|720p|576p|480p|m2160p|m1080p|m720p|microhd|bdremux|uhdremux|uhdrip|4k|uhd|hd|sd|hdr|hdr10|dv|dovi|sdr|10bits?"
     r"|web|webdl|webrip|bluray|bdrip|brrip|dvdrip|hdtv|hdrip|remux|repack|proper|remastered|remasterizada"
-    r"|extended|extendida|unrated|imax|complete|completa|pack|full|edicion|edition|version|theatrical|criterion|open|v|director|directors|cut|special|especial|hybrid|custom|rotulado"
+    r"|extended|extendida|unrated|imax|complete|completa|pack|full|edicion|edition|version|theatrical|criterion|open|director|directors|cut|special|especial|hybrid|custom|rotulado"
     r"|amzn|nf|dsnp|atvp|hmax|a3p|bcore|bd|br"
     r"|h264|h265|x264|x265|hevc|avc|av1|aac|ac3|eac3|ddp|dd|dts|atmos|truehd|flac|opus|mp3|mlp"
-    r"|spanish|espanol|castellano|cast|spa|esp|english|ingles|eng|dual|triaudio|multi|vose|sub|subs"
-    r"|es|en|us|uk|fr|de|it|jp|kr|lat|latino"
+    r"|spanish|espanol|castellano|cast|spa|esp|english|ingles|eng|dual|triaudio|multi|vose|sub|subs|lat|latino"
     r"|mkv|mp4|avi|m4v|mov|wmv|mpg|mpeg"
     r"|tmdb|imdb|tvdb"
     r")$"
@@ -143,7 +144,7 @@ class SearchService:
             )
         )
         folder_filter = (
-            self._season_folder_filter(titles, tv_first_air_year, expected_ids, season)
+            self._season_folder_filter(titles, tv_first_air_year, expected_ids, season, metadata)
             if season is not None and episode is None
             else None
         )
@@ -169,6 +170,7 @@ class SearchService:
                     media_type,
                     tv_first_air_year=tv_first_air_year,
                     expected_ids=expected_ids,
+                    metadata=metadata,
                 )
                 duplicates = 0
                 for entry in scored:
@@ -299,21 +301,58 @@ class SearchService:
         return False
 
     @staticmethod
+    def _tv_air_timestamp(metadata: MediaMetadata | None, season: int | None, episode: int | None) -> float | None:
+        if not metadata or not metadata.shares_title:
+            return None
+        dates = metadata.air_dates.get(season, {}) if season is not None else {}
+        aired = dates.get(episode) if episode is not None else None
+        aired = aired or min(dates.values(), default=None)
+        if not aired and metadata.year and metadata.year.isdigit():
+            aired = f"{metadata.year}-01-01"
+        if not aired:
+            return None
+        try:
+            return datetime.fromisoformat(aired).replace(tzinfo=UTC).timestamp()
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _tv_date_conflicts(
+        name: str,
+        published_at: int,
+        id_matched: bool,
+        metadata: MediaMetadata | None,
+        season: int | None,
+        episode: int | None,
+    ) -> bool:
+        """Descarta carpetas homónimas sin año compartidas antes de la emisión de la serie nueva."""
+        if id_matched or published_at <= 0 or not metadata or not metadata.shares_title:
+            return False
+        if _BRACKETED_YEAR_RE.search(name):
+            return False
+        aired_ts = SearchService._tv_air_timestamp(metadata, season, episode)
+        return aired_ts is not None and published_at < aired_ts - _AIR_DATE_MARGIN_SECONDS
+
+    @staticmethod
     def _season_folder_filter(
         titles: list[str],
         tv_first_air_year: str | None,
         expected_ids: dict[str, str],
         season: int | None = None,
+        metadata: MediaMetadata | None = None,
     ):
         _, phrases = SearchService._build_phrases(titles, None)
 
         def matches(item: dict) -> bool:
             name = str(item.get("name") or "")
             path = str(item.get("path") or "")
-            conflict, _ = SearchService._check_external_ids(f"{name} {path}", expected_ids)
+            conflict, id_matched = SearchService._check_external_ids(f"{name} {path}", expected_ids)
             if conflict:
                 return False
             if SearchService._tv_year_conflicts(name, tv_first_air_year, season):
+                return False
+            published_at = max(0, int(float(item.get("time", 0) or 0)))
+            if SearchService._tv_date_conflicts(name, published_at, id_matched, metadata, season, None):
                 return False
             candidate = SearchService._strip_leading_bracket_prefix(strip_diacritics(name).lower())
             spans = [(m.group(0), m.start(), m.end()) for m in _WORD_SPAN_RE.finditer(candidate)]
@@ -349,6 +388,7 @@ class SearchService:
         media_type: str = "movie",
         tv_first_air_year: str | None = None,
         expected_ids: dict[str, str] | None = None,
+        metadata: MediaMetadata | None = None,
     ) -> list[SearchResult]:
         scored = SearchService._filter_and_score(
             results,
@@ -359,6 +399,7 @@ class SearchService:
             media_type,
             tv_first_air_year=tv_first_air_year,
             expected_ids=expected_ids,
+            metadata=metadata,
         )
         scored.sort(key=lambda item: (-item[0], item[1], -item[2].size))
         return [entry[2] for entry in scored]
@@ -373,6 +414,7 @@ class SearchService:
         media_type: str = "movie",
         tv_first_air_year: str | None = None,
         expected_ids: dict[str, str] | None = None,
+        metadata: MediaMetadata | None = None,
     ) -> list[tuple[int, str, SearchResult]]:
         full_aliases, phrases = SearchService._build_phrases(titles, year)
         alias_vocab = frozenset(tok for alias in full_aliases for tok in alias.split())
@@ -540,6 +582,11 @@ class SearchService:
                     rejected["year"] += 1
                     continue
             if SearchService._tv_year_conflicts(result.name, tv_first_air_year, season):
+                rejected["year"] += 1
+                continue
+            if media_type == "tv" and SearchService._tv_date_conflicts(
+                result.name, result.published_at, id_matched, metadata, season, episode
+            ):
                 rejected["year"] += 1
                 continue
             if incompatible_number:
@@ -731,4 +778,6 @@ class SearchService:
                 languages=result.languages,
                 titles=metadata.titles,
                 strip_tv_year=strip_tv_year,
+                canonical_tv_title=metadata.canonical_title if media_type == "tv" else None,
+                tv_year=metadata.year if media_type == "tv" else None,
             )

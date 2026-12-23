@@ -259,11 +259,36 @@ Tras desplegar la Ronda 2 en Docker, lanzamos dos nuevas baterías sobre el hub 
 
 **Resumen global en vivo:** de **18** calidades mal clasificadas y **5** fallos totales de parseo en `*arr` a **0** calidades mal clasificadas y **0** fallos de parseo; detección real de `Idioma - Español` en películas multiplicada por **>10×** (del ~8 % al ~85 % de las películas con señal en español).
 
+### 7.3. Integración y verificación en vivo de la Issue #18 y la PR #17
+
+Se revisaron los casos reales reportados en la **Issue #18** y las aportaciones de la **PR #17**, integrando lo que faltaba sin regresiones:
+
+1. **Issue #18 (`title_roots` y `_TITLE_BOUNDARY_RE`):**
+   - `title_roots()` ya no trunca títulos de ≥3 palabras a raíces cortas (<4 letras como `"Si"`) ni a conectores/adverbios/verbos comunes en español e inglés (`si`, `como`, `cuando`, `donde`, `solo`, `when`, `how`, etc.), manteniendo intactos casos tipo `Atlantis The Lost Empire 2001` → `Atlantis`.
+   - Se eliminaron de `_TITLE_BOUNDARY_RE` palabras sueltas de 2 letras que chocan con español/inglés (`es`, `en`, `de`, `it`, `us`, `v`), eliminando falsos positivos como *«Si es martes, es asesinato»* o *«Perdidos en el espacio»*.
+2. **PR #17 (SkyHook canónico + filtro por `air_dates` en homónimas sin año):**
+   - `MetadataClient._sonarr_details` consulta SkyHook (`skyhook.sonarr.tv/v1/tvdb/shows/en/{tvdb_id}`) en paralelo con TMDB/TVMaze (~25–90 ms) para obtener `canonical_title`, `year` y `air_dates`, **sin volcar `alternativeTitles` ruidosos** y manteniendo el título en español de TMDB primero al buscar en el hub.
+   - En series homónimas (`shares_title`, p. ej. `ONE PIECE (2023)`, `Ghosts (US)`), las carpetas sin año cuya fecha real de compartición (`published_at > 0`) es >30 días anterior a la emisión se descartan automáticamente (sin falsos descartes cuando `time == 0`, y tomando la fecha real de la subcarpeta/vídeos inspeccionados).
+   - El título publicado para Sonarr se renombra al título canónico de SkyHook tras inferir idiomas (`_infer_languages`), conservando `source_name`, calidades normalizadas, tags de Custom Formats (`[HDO]`, `[GrupoHDS]`, etc.) y `SPANISH`, eliminando `importBlocked` tanto en Sonarr oficial como en forks.
+
+| Caso real (Issue #18 / PR #17) | Resultado en vivo (Bridge Docker → `*arr`) |
+|---|---|
+| Issue #18: `Si la vida te da mandarinas` S01E01 (`tvdb=428338`) | **4/4** `When Life Gives You Tangerines (2025) S01E01`, **0** *Si es martes*, **q_bad=0** |
+| Issue #18: `Si la vida te da mandarinas` S01 (`tvdb=428338`) | **4/4** packs S01 (17–26 GB), sin búsquedas en coreano ni `"Si"`, **q_bad=0** |
+| Issue #18: `Puñales por la espalda` 2019 (`tmdb=546554`) | **17/17** 2019 puros (**0** secuelas 2025), **17/17 `Idioma - Español`**, **q_bad=0** |
+| PR #17: `Complete Unknown` 2016 (`imdb=tt4230700`) | **0/0** (**0** falsos *A Complete Unknown 2024*) |
+| PR #17: `ONE PIECE (2023)` S01 (`sonarr-4k`) | **10/10 (100 %)** *(antes 4/11)*, carpetas anime antiguas filtradas por `air_dates`, **q_bad=0** |
+| PR #17: `Ghosts (US)` S01 (`sonarr`) | **9/9 (100 %)** `Ghosts (US) S01` *(antes `Fantasmas (2021)` daba `series=None`)* |
+| PR #17: `How I Met Your Mother` S01 (`sonarr`) | **6/6 (100 %)** `How I Met Your Mother (2005) S01 ... SPANISH` |
+| PR #17: `Aquí no hay quien viva` S03 (`sonarr-4k`) | **12/12 (100 %)** `No One Could Live Here (2003) S03 ... SPANISH` |
+| PR #17: `Machos alfa` S01 (`sonarr-4k`) | **9/9 (100 %)** `Alpha Males (2022) S01 ... SPANISH` |
+| PR #17: `Mono Malo / Bad Monkey` S01 (`sonarr`) | **11/11 (100 %)** `Bad Monkey (2024) S01 ... SPANISH` |
+
 ---
 
 ## 8. Validación técnica y posibles líneas futuras
 
-- **Tests unitarios:** `80 passed` (cobertura de regresión para Rondas 1, 2 y 3).
+- **Tests unitarios:** `81 passed` (cobertura de regresión para Rondas 1, 2, 3, Issue #18 y PR #17).
 - **Calidad estática:** `ruff check app tests` limpio y `pyright` con `0 errors, 0 warnings`.
 - **Despliegue verificado:** imagen local `ghcr.io/antaneyes/airdcpp-torznab-bridge:dev-search-tuning` desplegada y probada en `airdcpp-bridge` (`/health/live`, `/health/ready`, 0 listas parciales abiertas al terminar).
 - **Ideas futuras detectadas durante la investigación:**

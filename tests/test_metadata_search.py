@@ -796,3 +796,106 @@ def test_format_arr_release_title_normalizes_movies_tv_qualities_and_spanish():
         strip_tv_year=False,
     )
     assert t5 == "ONE PIECE (2023) S01 2160p WEB-DL EAC3 5.1 x265 SPANISH"
+
+    # Renombrado canónico SkyHook para evitar importBlocked en Sonarr (conserva calidades, CF y SPANISH)
+    t6 = format_arr_release_title(
+        "Mono Malo (2024) {Tvdb=408436} S01 1080p WEBDL x265 [GrupoHDS]",
+        item_type="bundle",
+        media_type="tv",
+        season=1,
+        languages=["Spanish"],
+        titles=["Mono Malo", "Bad Monkey"],
+        canonical_tv_title="Bad Monkey",
+        tv_year="2024",
+    )
+    assert t6 == "Bad Monkey (2024) S01 1080p WEBDL x265 [GrupoHDS] SPANISH"
+
+    # Episodio suelto con título español -> canónico SkyHook + SPANISH
+    t7 = format_arr_release_title(
+        "Machos alfa S05E01 [NF WEB-DL 1080p AVC ES DD+ Atmos 5.1][HDO].mkv",
+        item_type="file",
+        media_type="tv",
+        season=5,
+        episode=1,
+        languages=["Spanish"],
+        titles=["Machos alfa", "Alpha Males"],
+        canonical_tv_title="Alpha Males",
+        tv_year="2022",
+    )
+    assert t7 == "Alpha Males (2022) S05E01 [NF WEB-DL 1080p AVC ES DD+ Atmos 5.1][HDO] SPANISH.mkv"
+
+    # Ghosts (US) ya incluye desambiguador (US): no duplicar año
+    t8 = format_arr_release_title(
+        "Fantasmas (2021) T1 [WEB-DL 1080p]",
+        item_type="directory",
+        media_type="tv",
+        season=1,
+        languages=["Spanish"],
+        titles=["Fantasmas", "Ghosts (US)"],
+        canonical_tv_title="Ghosts (US)",
+        tv_year="2021",
+    )
+    assert t8 == "Ghosts (US) S01 [WEB-DL 1080p] SPANISH"
+
+
+async def test_issue18_and_pr17_skyhook_air_date_homonym_protection():
+    from datetime import UTC, datetime
+
+    gib = 1024**3
+
+    # Issue #18 Caso 1: "Si es martes, es asesinato" y "Perdidos en el espacio" no pasan por 'es'/'en'
+    tangerines = [
+        SearchResult(release_id="bad_si", name="Si es martes, es asesinato S01E01.mkv", size=1 * gib, tth="A"),
+        SearchResult(release_id="ok_mand", name="Si la vida te da mandarinas S01E01.mkv", size=1 * gib, tth="B"),
+    ]
+    assert [
+        r.release_id
+        for r in SearchService._filter_and_rank(
+            tangerines, ["Si la vida te da mandarinas", "When Life Gives You Tangerines"], None, 1, 1, "tv"
+        )
+    ] == ["ok_mand"]
+
+    perdidos = [
+        SearchResult(release_id="bad_en", name="Perdidos en el espacio S01 1080p", size=10 * gib, item_type="bundle"),
+        SearchResult(release_id="ok_lost", name="Perdidos (2004) S01 1080p", size=15 * gib, item_type="bundle"),
+    ]
+    assert [
+        r.release_id for r in SearchService._filter_and_rank(perdidos, ["Perdidos", "Lost"], None, 1, None, "tv")
+    ] == ["ok_lost"]
+
+    # PR #17: SkyHook metadata (canonical_title + air_dates + shares_title) + filtro por fecha de emisión
+    def handler(request: httpx.Request):
+        if request.url.path == "/v1/tvdb/shows/en/392276":
+            return httpx.Response(
+                200,
+                json={
+                    "title": "ONE PIECE (2023)",
+                    "firstAired": "2023-08-31",
+                    "episodes": [{"seasonNumber": 1, "episodeNumber": 1, "airDate": "2023-08-31"}],
+                },
+            )
+        return httpx.Response(404)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    md = await MetadataClient(http).details(None, tvdb_id="392276", media_type="tv")
+    assert md.canonical_title == "ONE PIECE (2023)"
+    assert md.shares_title is True
+    assert md.air_dates == {1: {1: "2023-08-31"}}
+    await http.aclose()
+
+    old_ts = int(datetime(2021, 5, 1, tzinfo=UTC).timestamp())
+    new_ts = int(datetime(2023, 9, 5, tzinfo=UTC).timestamp())
+    op_items = [
+        SearchResult(
+            release_id="anime_old", name="One Piece S01 1080p", size=10 * gib, item_type="bundle", published_at=old_ts
+        ),
+        SearchResult(
+            release_id="live_new", name="One Piece S01 1080p", size=20 * gib, item_type="bundle", published_at=new_ts
+        ),
+        # Sin fecha (published_at=0): no se descarta en falso
+        SearchResult(release_id="no_ts", name="One Piece S01 1080p", size=20 * gib, item_type="bundle", published_at=0),
+    ]
+    kept = SearchService._filter_and_rank(
+        op_items, ["One Piece"], None, 1, None, "tv", tv_first_air_year="2023", metadata=md
+    )
+    assert {r.release_id for r in kept} == {"live_new", "no_ts"}

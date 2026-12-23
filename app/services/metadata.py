@@ -8,8 +8,10 @@ from dataclasses import dataclass, field
 import httpx
 
 logger = logging.getLogger(__name__)
+SONARR_METADATA_URL = "https://skyhook.sonarr.tv/v1/tvdb/shows/en"
 _YEAR_IN_QUERY_RE = re.compile(r"(?:\s|\()(\d{4})(?:\)|$)")
 _TRAILING_YEAR_RE = re.compile(r"\s*\(?\d{4}\)?\s*$")
+_DISAMBIGUATED_TITLE_RE = re.compile(r"\((?:(?:19|20)\d{2}|US|UK|AU|CA|ES)\)\s*$", re.I)
 
 
 @dataclass
@@ -20,6 +22,13 @@ class MediaMetadata:
     original_language: str | None = None
     year: str | None = None
     tmdb_id: str | None = None
+    canonical_title: str | None = None
+    air_dates: dict[int, dict[int, str]] = field(default_factory=dict)
+
+    @property
+    def shares_title(self) -> bool:
+        """TVDB añade año o país («ONE PIECE (2023)», «Ghosts (US)») cuando existe otra serie homónima."""
+        return bool(_DISAMBIGUATED_TITLE_RE.search(self.canonical_title or ""))
 
 
 class MetadataClient:
@@ -76,9 +85,22 @@ class MetadataClient:
 
         found: list[str] = []
         tmdb = MediaMetadata()
+        sonarr = MediaMetadata()
+        tvmaze_titles: list[str] = []
         tvmaze_year: str | None = None
         had_error = False
-        if self.tmdb_api_key and (imdb_id or tvdb_id):
+        want_sonarr = media_type == "tv" and bool(tvdb_id)
+
+        if self.tmdb_api_key and (imdb_id or tvdb_id) and want_sonarr:
+            (tmdb, tmdb_failed), (tvmaze_titles, tvmaze_year, tvmaze_failed), (sonarr, _) = await asyncio.gather(
+                self._tmdb_details(query, imdb_id, tmdb_id, media_type, tvdb_id),
+                self._tvmaze_titles(imdb_id, tvdb_id),
+                self._sonarr_details(tvdb_id or ""),
+            )
+            had_error = tmdb_failed or tvmaze_failed
+            found.extend(tmdb.titles)
+            found.extend(tvmaze_titles)
+        elif self.tmdb_api_key and (imdb_id or tvdb_id):
             (tmdb, tmdb_failed), (tvmaze_titles, tvmaze_year, tvmaze_failed) = await asyncio.gather(
                 self._tmdb_details(query, imdb_id, tmdb_id, media_type, tvdb_id),
                 self._tvmaze_titles(imdb_id, tvdb_id),
@@ -90,14 +112,29 @@ class MetadataClient:
             tmdb, tmdb_failed = await self._tmdb_details(query, imdb_id, tmdb_id, media_type, tvdb_id)
             had_error = tmdb_failed
             found.extend(tmdb.titles)
+        elif (imdb_id or tvdb_id) and want_sonarr:
+            (tvmaze_titles, tvmaze_year, tvmaze_failed), (sonarr, _) = await asyncio.gather(
+                self._tvmaze_titles(imdb_id, tvdb_id),
+                self._sonarr_details(tvdb_id or ""),
+            )
+            had_error = tvmaze_failed
+            found.extend(tvmaze_titles)
         elif imdb_id or tvdb_id:
             tvmaze_titles, tvmaze_year, tvmaze_failed = await self._tvmaze_titles(imdb_id, tvdb_id)
             had_error = tvmaze_failed
             found.extend(tvmaze_titles)
+
+        # El título canónico de SkyHook se añade al final para mantener el título español
+        # de TMDB primero al buscar en hubs hispanohablantes, sin volcar alias ruidosos.
+        if sonarr.canonical_title:
+            found.append(sonarr.canonical_title)
         if query:
             found.append(query)
         unique = list(dict.fromkeys(t.strip() for t in found if t and t.strip()))
-        resolved_year = tmdb.year or tvmaze_year
+        resolved_year = sonarr.year or tmdb.year or tvmaze_year
+        canonical = sonarr.canonical_title or (
+            tmdb.original_title if media_type == "tv" and tmdb.original_language == "en" else None
+        )
         metadata = MediaMetadata(
             unique,
             tmdb.localized_title,
@@ -105,6 +142,8 @@ class MetadataClient:
             tmdb.original_language,
             resolved_year,
             tmdb.tmdb_id or tmdb_id,
+            canonical,
+            sonarr.air_dates,
         )
         ttl = self.failure_cache_ttl if had_error else self.cache_ttl
         if ttl > 0:
@@ -235,3 +274,39 @@ class MetadataClient:
         except (httpx.HTTPError, KeyError, ValueError) as exc:
             logger.warning("No se pudieron obtener metadatos de TVMaze: %s", exc)
             return [], None, True
+
+    async def _sonarr_details(self, tvdb_id: str) -> tuple[MediaMetadata, bool]:
+        if not tvdb_id or not tvdb_id.strip().isdigit():
+            return MediaMetadata(), False
+        try:
+            response = await self.client.get(f"{SONARR_METADATA_URL}/{tvdb_id.strip()}", timeout=5.0)
+            if response.status_code == 404:
+                return MediaMetadata(), False
+            response.raise_for_status()
+            show = response.json()
+            if not isinstance(show, dict):
+                return MediaMetadata(), False
+            title = str(show.get("title") or "").strip() or None
+            first_aired = str(show.get("firstAired") or "")
+            year = first_aired[:4] if len(first_aired) >= 4 and first_aired[:4].isdigit() else None
+            air_dates: dict[int, dict[int, str]] = {}
+            for ep in show.get("episodes") or ():
+                if not isinstance(ep, dict):
+                    continue
+                s_num = ep.get("seasonNumber")
+                e_num = ep.get("episodeNumber")
+                aired = str(ep.get("airDate") or "")[:10]
+                if isinstance(s_num, int) and isinstance(e_num, int) and len(aired) == 10:
+                    air_dates.setdefault(s_num, {})[e_num] = aired
+            return (
+                MediaMetadata(
+                    titles=[title] if title else [],
+                    year=year,
+                    canonical_title=title,
+                    air_dates=air_dates,
+                ),
+                False,
+            )
+        except (httpx.HTTPError, KeyError, ValueError, TypeError) as exc:
+            logger.warning("No se pudieron obtener metadatos de Sonarr (SkyHook): %s", exc)
+            return MediaMetadata(), True

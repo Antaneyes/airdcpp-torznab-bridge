@@ -994,6 +994,10 @@ class AirDCClient:
                     if use_selected
                     else f"filelist:{cid}:{target_path}"
                 )
+                selected_time = int(float(selected.get("time") or 0))
+                if not selected_time:
+                    video_times = [int(float(v.get("time") or 0)) for v in videos if int(float(v.get("time") or 0)) > 0]
+                    selected_time = max(video_times) if video_times else int(float(folder.get("time") or 0))
                 return "verified", {
                     **selected,
                     "id": item_id,
@@ -1001,7 +1005,7 @@ class AirDCClient:
                     "path": target_path,
                     "users": folder.get("users"),
                     "hits": folder.get("hits", 1),
-                    "time": selected.get("time", folder.get("time", 0)),
+                    "time": selected_time,
                     "_verified_display": display,
                     "size": sum(int(float(value.get("size", 0) or 0)) for value in videos),
                     "type": {"id": "bundle", "files": len(videos)},

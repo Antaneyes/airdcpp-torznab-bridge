@@ -103,10 +103,17 @@ _NON_ROOT_FIRST_WORDS = frozenset(
     {
         "a", "ante", "bajo", "con", "contra", "de", "del", "desde", "en", "entre", "hacia", "hasta", "para", "por",
         "segun", "sin", "sobre", "tras", "el", "la", "los", "las", "un", "una", "todo", "toda", "todos", "todas",
+        "si", "no", "ni", "ya", "que", "quien", "como", "cuando", "donde", "mientras", "solo", "mas", "menos", "muy",
+        "algo", "nada", "esto", "esta", "este", "eso", "esa", "ese", "aquel", "mi", "tu", "su", "nos", "vos",
         "the", "of", "in", "on", "at", "to", "for", "from", "with", "into", "over", "under",
+        "who", "what", "when", "where", "why", "how", "if", "all", "one", "two", "new", "old", "big", "bad", "good",
+        "last", "first", "my", "your", "our", "his", "her", "its", "is", "are", "was", "be", "do", "go", "get", "let",
+        "make", "take", "see", "find", "call", "save", "kill", "meet", "love", "live", "die",
     }
 )
 _SPANISH_AFTER_A = frozenset({"el", "la", "los", "las", "un", "una", "mi", "tu", "su", "lo"})
+_TV_EPISODE_SPLIT_RE = re.compile(r"\b(?:S\d{1,2}\s*E[P]?\d{1,3}|\d{1,2}x\d{1,3})\b", re.I)
+_TITLE_HAS_DISAMBIGUATOR_RE = re.compile(r"\((?:(?:19|20)\d{2}|US|UK|AU|CA|ES)\)\s*$", re.I)
 
 
 def strip_diacritics(value: str) -> str:
@@ -145,13 +152,19 @@ def title_roots(titles: list[str], year: str | None = None) -> list[str]:
                 words.pop()
         # Radarr elimina a veces los dos puntos de los subtítulos antes de
         # consultar el indexador: "Atlantis The Lost Empire 2001".
-        # Evitamos cortar títulos en español con preposición ("Ataque a los Titanes", "Bajo la misma estrella").
+        # Nunca truncamos a raíces cortas (<4 letras, p. ej. "Si la vida..." -> "Si")
+        # ni frases comunes en español/inglés ("Ataque a los Titanes", "Como el perro...").
         if len(words) >= 3:
             first_norm = normalize_text(words[0])
             second_norm = normalize_text(words[1])
             third_norm = normalize_text(words[2])
             spanish_prep_a = second_norm == "a" and (third_norm in _SPANISH_AFTER_A or len(words) < 4)
-            if first_norm not in _NON_ROOT_FIRST_WORDS and second_norm in _SUBTITLE_ARTICLES and not spanish_prep_a:
+            if (
+                len(first_norm) >= 4
+                and first_norm not in _NON_ROOT_FIRST_WORDS
+                and second_norm in _SUBTITLE_ARTICLES
+                and not spanish_prep_a
+            ):
                 words = words[:1]
         clean = " ".join(words)
         normalized = normalize_text(clean)
@@ -261,6 +274,8 @@ def format_arr_release_title(
     languages: list[str] | None = None,
     titles: list[str] | None = None,
     strip_tv_year: bool = False,
+    canonical_tv_title: str | None = None,
+    tv_year: str | None = None,
 ) -> str:
     """Normaliza un título del hub DC++ para que Radarr/Sonarr lo parseen sin fallos.
 
@@ -312,10 +327,18 @@ def format_arr_release_title(
         if year and not re.search(rf"\b{re.escape(year)}\b", stem):
             stem = f"{stem} ({year})"
 
-    # 5. Series: limpiar {tmdb/tvdb} que rompen Sonarr, normalizar T1/Temporada 1 -> S01
-    # y recolocar tags técnicos que queden delante de Sxx.
+    # 5. Series: limpiar {tmdb/tvdb} que rompen Sonarr, normalizar T1/Temporada 1 -> S01,
+    # recolocar tags técnicos que queden delante de Sxx y usar el título canónico de Sonarr si existe.
     if media_type == "tv":
         stem = _EXTERNAL_ID_TAG_RE.sub("", stem).strip()
+        canonical_head: str | None = None
+        if canonical_tv_title:
+            if _TITLE_HAS_DISAMBIGUATOR_RE.search(canonical_tv_title):
+                canonical_head = canonical_tv_title
+            elif tv_year:
+                canonical_head = f"{canonical_tv_title} ({tv_year})"
+            else:
+                canonical_head = canonical_tv_title
         if season is not None and episode is None:
             canonical_s = f"S{season:02d}"
             s_re = season_pattern(season)
@@ -344,14 +367,20 @@ def format_arr_release_title(
                 if strip_tv_year:
                     cleaned_prefix = re.sub(r"\s*\((?:19|20)\d{2}\)\s*", " ", cleaned_prefix)
                 cleaned_prefix = " ".join(cleaned_prefix.split()).strip(" -._")
-                if cleaned_prefix:
+                final_prefix = canonical_head or cleaned_prefix
+                if final_prefix:
                     extra = " ".join(moved_tags)
-                    parts = [cleaned_prefix, canonical_s]
+                    parts = [final_prefix, canonical_s]
                     if suffix:
                         parts.append(suffix)
                     if extra:
                         parts.append(extra)
                     stem = " ".join(parts)
+        elif canonical_head:
+            ep_match = _TV_EPISODE_SPLIT_RE.search(stem)
+            if ep_match:
+                tail = stem[ep_match.start() :].strip()
+                stem = f"{canonical_head} {tail}"
 
     # 6. Visibilidad explícita de idioma español para el CF 'Idioma - Español' de Radarr/Sonarr.
     if languages and "Spanish" in languages and not _ARR_SPANISH_TOKEN_RE.search(stem):
