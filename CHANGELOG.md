@@ -2,6 +2,23 @@
 
 All notable changes are documented here. This project follows semantic versioning.
 
+## [2.2.2] - 2026-12-23
+
+### Changed
+
+- Overhauled Docker/application logging for clarity and signal-to-noise ratio:
+  - Unified compact format (`YYYY-MM-DD HH:MM:SS INFO  [component] message`) across app and `uvicorn.error`, silencing noisy `httpx`, `httpcore`, `uvicorn.access`, `aiosqlite` and `asyncio` loggers.
+  - Startup log now reports the exact bridge version (`v2.2.2`) and active runtime settings without exposing credentials.
+  - Moved routine HTTP polling (`/api/v2/torrents/info`, `/api/v2/app/*`, `/health/*`, expected `403` session probes) and internal search pipeline chatter (per-variant traces, relevance filter counters, hub anti-flood waits, partial filelist inspections) to `DEBUG`.
+  - Added concise `INFO` logs for meaningful events: 1-line search summaries (type, title, season/episode, IDs, result count, variants or cache hit, duration) and download lifecycle transitions (`Descarga iniciada`, `Descarga completada`, `Descarga fallida o ausente en AirDC++`, `Descarga eliminada`) with human-readable sizes.
+  - Added detailed `DEBUG` rejection breakdown for season deep inspection (`dirs_raw`, `candidatos`, `verificados`, `suprimidos`, `descartados` and observed subfolder names when a candidate fails validation).
+
+### Fixed
+
+- Fixed TV season deep inspection dropping valid parent series folders from DC++/NMDC peers that report `size = 0` and/or `files = 0` when episodes live exclusively in season subfolders (e.g. `Series {tvdb-295837}` showing `0 B` with 3 season subdirectories) (#19). Known small folders (`0 < size < 100 MiB`) and single-file non-nested folders are still rejected, and folders with confirmed `size > 0` retain inspection priority over `size = 0` candidates.
+- Explicit season folders reported with `size = 0` are now inspected via partial filelist so their real video size is computed instead of being discarded.
+- Aligned `_season_folder_filter` with `_filter_and_score` so folders whose `{tvdb/tmdb/imdb}` tag matches the requested series ID are accepted even when followed by a subtitle or alternate title separator (#19).
+
 ## [2.2.1] - 2026-12-23
 
 ### Fixed

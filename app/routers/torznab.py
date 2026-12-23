@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import APIRouter, Request, Response
 
 from app.core.security import is_valid_api_key
@@ -6,6 +8,7 @@ from app.services.airdcpp import AirDCError
 from app.utils.xml import caps_xml, error_xml, feed_xml, result_category
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def _parse_optional_non_negative_int(value: str | None) -> tuple[int | None, bool]:
@@ -39,6 +42,7 @@ async def torznab(
 ) -> Response:
     settings = request.app.state.settings
     if not is_valid_api_key(apikey, settings):
+        logger.warning("Torznab rechazado: API key inválida (t=%s)", t)
         return Response(error_xml(100, "API key inválida"), status_code=401, media_type="application/xml")
     if t == "caps":
         return Response(caps_xml(settings.music_enabled), media_type="application/xml")
@@ -97,4 +101,5 @@ async def torznab(
         )
         return Response(xml, media_type="application/xml")
     except AirDCError as exc:
+        logger.error("Error de AirDC++ en búsqueda Torznab (t=%s): %s", t, exc)
         return Response(error_xml(900, str(exc)), status_code=503, media_type="application/xml")

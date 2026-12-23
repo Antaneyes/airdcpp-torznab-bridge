@@ -224,7 +224,7 @@ class AirDCClient:
                     )
                     converted = self._convert_results(raw, query, season, extensions)
                     if converted:
-                        logger.info(
+                        logger.debug(
                             "Temporada S%02d resuelta priorizando carpetas: resultados=%d",
                             season,
                             len(converted),
@@ -294,7 +294,7 @@ class AirDCClient:
                     if original_path != root_path:
                         await self._change_filelist_directory(cid, root_path)
                         restore_needed[0] = True
-                    logger.info(
+                    logger.debug(
                         "Reutilizando lista abierta cid=%s ruta_inicial=%r ruta_inspeccion=%r",
                         cid,
                         original_path,
@@ -326,7 +326,7 @@ class AirDCClient:
                 elif restore_needed[0] and original_path:
                     try:
                         await self._change_filelist_directory(cid, original_path)
-                        logger.info("Lista cid=%s restaurada en %r", cid, original_path)
+                        logger.debug("Lista cid=%s restaurada en %r", cid, original_path)
                     except (AirDCError, httpx.HTTPError):
                         logger.warning("No se pudo restaurar la lista cid=%s en %r", cid, original_path)
 
@@ -345,7 +345,7 @@ class AirDCClient:
                     return None
                 return await self._filelist_items(cid, root_path)
         except (AirDCError, httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-            logger.info("No se pudo inspeccionar la carpeta %r: %s", folder.get("name"), exc)
+            logger.debug("No se pudo inspeccionar la carpeta %r: %s", folder.get("name"), exc)
             return None
 
     @staticmethod
@@ -372,7 +372,7 @@ class AirDCClient:
         response.raise_for_status()
         queue_wait = self._hub_search_queue_wait(response)
         if queue_wait > 0:
-            logger.info(
+            logger.debug(
                 "Búsqueda en cola por intervalo del hub: esperando %.2fs pattern=%r",
                 queue_wait,
                 query_data.get("pattern"),
@@ -483,7 +483,7 @@ class AirDCClient:
                 seen_locations[loc_key] = len(output)
             output.append(result)
         if season is not None:
-            logger.info(
+            logger.debug(
                 "Temporada S%02d: explicitas=%d verificadas_por_resultados=%d verificadas_por_lista=%d salida=%d",
                 season,
                 explicit_seasons,
@@ -671,14 +671,20 @@ class AirDCClient:
 
     @staticmethod
     def _is_suspicious_explicit_season(item: dict) -> bool:
-        """Detecta carpetas nombradas como temporada única que podrían ocultar otras temporadas."""
+        """Detecta carpetas nombradas como temporada única que podrían ocultar otras temporadas
+        o cuyo tamaño no fue anunciado por el peer remoto (size == 0 en DC++/NMDC)."""
         raw_type = item.get("type", {})
         if not isinstance(raw_type, dict):
             return False
         files = int(raw_type.get("files", 0) or 0)
         dirs = int(raw_type.get("directories", 0) or 0)
         size = int(float(item.get("size", 0) or 0))
-        return dirs >= 1 or files >= _SUSPICIOUS_EXPLICIT_SEASON_FILES or size >= _SUSPICIOUS_EXPLICIT_SEASON_BYTES
+        return (
+            size == 0
+            or dirs >= 1
+            or files >= _SUSPICIOUS_EXPLICIT_SEASON_FILES
+            or size >= _SUSPICIOUS_EXPLICIT_SEASON_BYTES
+        )
 
     @staticmethod
     def _clean_synthetic_season_base(folder_name: str, fallback_query: str) -> str:
@@ -699,45 +705,76 @@ class AirDCClient:
         already_verified = self._verified_season_folders(raw, season)
         seen_folders = inspected_folders if inspected_folders is not None else set()
         eligible: list[tuple[dict, bool]] = []
+        dirs_raw = 0
+        rejected = {
+            "verified": 0,
+            "audio": 0,
+            "extras": 0,
+            "size": 0,
+            "files": 0,
+            "non_tv_path": 0,
+            "filter": 0,
+            "explicit_ok": 0,
+            "other_season": 0,
+        }
         for item in raw:
             raw_type = item.get("type", {})
             if not isinstance(raw_type, dict) or raw_type.get("id") != "directory":
                 continue
+            dirs_raw += 1
             name = str(item.get("name") or "")
             if str(item.get("id")) in already_verified:
+                rejected["verified"] += 1
                 continue
             if _AUDIO_ONLY_FOLDER_RE.search(name):
+                rejected["audio"] += 1
                 continue
             if season != 0 and _EXTRAS_NAME_RE.search(name):
+                rejected["extras"] += 1
                 continue
-            if int(float(item.get("size", 0) or 0)) < 100 * 1024 * 1024:
+            size = int(float(item.get("size", 0) or 0))
+            files = int(raw_type.get("files", 0) or 0)
+            directories = int(raw_type.get("directories", 0) or 0)
+            # En DC++/NMDC sin extensión ASCH/DU, las carpetas padre pueden llegar con size=0
+            # y/o files=0 (p. ej. solo subcarpetas de temporada en la raíz). Solo descartamos
+            # cuando el tamaño es conocido y pequeño, o cuando sabemos que no hay subcarpetas
+            # y el peer sí reportó tamaño o conteo (<2 archivos).
+            if 0 < size < 100 * 1024 * 1024:
+                rejected["size"] += 1
                 continue
-            if int(raw_type.get("files", 0) or 0) < 2:
+            if files < 2 and directories == 0 and (size > 0 or files > 0):
+                rejected["files"] += 1
                 continue
             folder_path = str(item.get("path") or "")
             if self._is_non_tv_path(folder_path):
+                rejected["non_tv_path"] += 1
                 continue
             if folder_filter is not None and not folder_filter(item):
+                rejected["filter"] += 1
                 continue
 
             multi_season = is_multi_season_name(name)
             matches_requested = bool(season_pattern(season).search(name)) and not multi_season
             if matches_requested:
                 # Las carpetas que dicen ser la temporada pedida pero tienen subcarpetas,
-                # muchos archivos o un tamaño enorme se verifican para evitar mezclas (p. ej. T6 con S06+S07).
+                # muchos archivos, un tamaño enorme o size=0 se verifican para sanearlas/medirlas.
                 if not self._is_suspicious_explicit_season(item):
+                    rejected["explicit_ok"] += 1
                     continue
                 eligible.append((item, True))
                 continue
             # Si declara explícitamente OTRA temporada única (p. ej. S03 buscando S01), la saltamos.
             if not multi_season and SEASON_RE.search(name):
+                rejected["other_season"] += 1
                 continue
             eligible.append((item, False))
 
-        # Priorizar carpetas sospechosas (para sanearlas/reemplazarlas), luego multitemporada con
-        # subcarpetas y mayor tamaño para aprovechar al máximo season_inspect_max.
+        # Priorizar siempre carpetas con tamaño confirmado (size > 0) antes que size == 0
+        # para no gastar season_inspect_max en carpetas sin metadatos cuando hay candidatas confirmadas.
         eligible.sort(
             key=lambda pair: (
+                -int(pair[1] and int(float(pair[0].get("size", 0) or 0)) > 0),
+                -int(int(float(pair[0].get("size", 0) or 0)) > 0),
                 -int(pair[1]),
                 -int(int((pair[0].get("type") or {}).get("directories", 0) or 0) > 0),
                 -int(float(pair[0].get("size", 0) or 0)),
@@ -781,12 +818,15 @@ class AirDCClient:
 
         enriched = [{**item, "_suppressed": True} if id(item) in suppressed_ids else item for item in raw]
         enriched.extend(additions)
-        logger.info(
-            "Inspeccion profunda S%02d: candidatos=%d verificados=%d suprimidos=%d",
+        nonzero_rejected = {reason: count for reason, count in rejected.items() if count}
+        logger.debug(
+            "Inspeccion profunda S%02d: dirs_raw=%d candidatos=%d verificados=%d suprimidos=%d descartados=%s",
             season,
+            dirs_raw,
             len(candidates),
             len(additions),
             len(suppressed_ids),
+            nonzero_rejected,
         )
         return enriched
 
@@ -907,8 +947,9 @@ class AirDCClient:
 
                 # Si existe una subcarpeta de temporada (no Extras), se descarga esa ruta y no
                 # la raiz completa (que podria contener otras temporadas).
+                root_subdirs = _non_junk_subdirs(items)
                 target = None
-                for candidate in _non_junk_subdirs(items):
+                for candidate in root_subdirs:
                     cname = str(candidate.get("name") or "")
                     if season_pattern(season).search(cname) and not is_multi_season_name(cname):
                         target = candidate
@@ -946,6 +987,14 @@ class AirDCClient:
 
                 validated = self._validate_season_videos(all_videos, season, explicit_target=target is not None)
                 if validated is None:
+                    logger.debug(
+                        "Inspeccion S%02d sin coincidencia en %r (target=%r, subdirs=%s, videos=%d)",
+                        season,
+                        folder.get("name"),
+                        target.get("name") if target else None,
+                        [str(d.get("name") or "") for d in root_subdirs[:8]],
+                        len(all_videos),
+                    )
                     return "invalid", None
                 videos, regular_videos, needs_selection = validated
 
@@ -1013,7 +1062,7 @@ class AirDCClient:
                     "_selected_files": selected_files,
                 }
         except (AirDCError, httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-            logger.info("No se pudo inspeccionar la carpeta %r: %s", folder.get("name"), exc)
+            logger.debug("No se pudo inspeccionar la carpeta %r: %s", folder.get("name"), exc)
             return "unavailable", None
 
     async def _wait_filelist(self, cid: str, expected_path: str | None = None) -> bool:
@@ -1162,7 +1211,7 @@ class AirDCClient:
                 hub_response.raise_for_status()
                 queue_wait = self._hub_search_queue_wait(hub_response, self.settings.download_search_timeout)
                 if queue_wait > 0:
-                    logger.info("Descarga en cola por intervalo del hub: esperando %.2fs", queue_wait)
+                    logger.debug("Descarga en cola por intervalo del hub: esperando %.2fs", queue_wait)
                     await asyncio.sleep(queue_wait)
                 deadline = time.monotonic() + self.settings.download_search_timeout
                 selected = None

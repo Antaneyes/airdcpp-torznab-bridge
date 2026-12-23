@@ -4,6 +4,7 @@ import urllib.parse
 
 from fastapi import APIRouter, Request, Response
 
+from app.core.logging import format_size
 from app.core.security import valid_login
 from app.models import DownloadRecord, DownloadState
 from app.services.airdcpp import AirDCError
@@ -34,11 +35,15 @@ def _auth_error() -> Response:
 async def login(request: Request) -> Response:
     form = await request.form()
     settings = request.app.state.settings
-    valid = valid_login(str(form.get("username", "")), str(form.get("password", "")), settings)
+    username = str(form.get("username", ""))
+    valid = valid_login(username, str(form.get("password", "")), settings)
     response = Response("Ok." if valid else "Fails.", status_code=200, media_type="text/plain")
     if valid:
         sid = request.app.state.sessions.create()
         response.set_cookie("SID", sid, httponly=True, samesite="strict", path="/")
+        logger.debug("Login qBittorrent correcto (usuario=%r)", username)
+    else:
+        logger.warning("Login qBittorrent rechazado (usuario=%r)", username)
     return response
 
 
@@ -84,6 +89,7 @@ async def _refresh(request: Request, category: str | None = None) -> list[Downlo
     refreshed: list[DownloadRecord] = []
     updated: list[DownloadRecord] = []
     for record in records:
+        prev_state = record.state
         before = (
             record.size,
             record.downloaded,
@@ -139,6 +145,20 @@ async def _refresh(request: Request, category: str | None = None) -> list[Downlo
         )
         if after != before:
             updated.append(record)
+            if prev_state != DownloadState.COMPLETED and record.state == DownloadState.COMPLETED:
+                logger.info(
+                    "Descarga completada | cat=%s | %r (%s)",
+                    record.category,
+                    record.name,
+                    format_size(record.size),
+                )
+            elif prev_state != DownloadState.FAILED and record.state == DownloadState.FAILED:
+                logger.warning(
+                    "Descarga fallida o ausente en AirDC++ | cat=%s | %r | bundle=%s",
+                    record.category,
+                    record.name,
+                    record.bundle_id,
+                )
         refreshed.append(record)
     await repository.save_downloads(updated)
     return refreshed
@@ -197,6 +217,7 @@ async def torrent_info(request: Request, category: str | None = None, hashes: st
     try:
         records = await _refresh(request, category)
     except AirDCError as exc:
+        logger.warning("Error al consultar descargas en AirDC++: %s", exc)
         return Response(str(exc), status_code=502, media_type="text/plain")
     if hashes:
         wanted = {item.strip().lower() for item in hashes.split("|") if item.strip()}
@@ -294,6 +315,13 @@ async def torrent_add(request: Request) -> Response:
                     added_on=int(time.time()),
                 )
             )
+            logger.info(
+                "Descarga iniciada | cat=%s | %r (%s) | bundle=%s",
+                category,
+                release.name,
+                format_size(release.size),
+                bundle_id,
+            )
             success = True
         except AirDCError as exc:
             logger.warning("No se pudo iniciar la descarga %s (%s): %s", release_id, release.name, exc)
@@ -319,8 +347,15 @@ async def torrent_delete(request: Request) -> Response:
             try:
                 await request.app.state.airdcpp.remove_bundle(record.bundle_id, delete_files)
             except AirDCError as exc:
+                logger.warning("Error al eliminar bundle %s (%r): %s", record.bundle_id, record.name, exc)
                 return Response(str(exc), status_code=502)
         await request.app.state.repository.mark_removed(download_id)
+        logger.info(
+            "Descarga eliminada | cat=%s | %r (delete_files=%s)",
+            record.category,
+            record.name,
+            delete_files,
+        )
     return Response("Ok.", media_type="text/plain")
 
 

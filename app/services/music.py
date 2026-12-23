@@ -16,6 +16,7 @@ Flujo:
 import asyncio
 import hashlib
 import logging
+import time
 
 from app.config import Settings
 from app.models import SearchResult
@@ -151,6 +152,7 @@ class MusicSearchService:
         return variants
 
     async def search(self, query: str | None, artist: str | None, album: str | None) -> list[SearchResult]:
+        started = time.monotonic()
         artist = (artist or "").strip() or None
         album = (album or "").strip() or None
         query = (query or "").strip() or None
@@ -158,10 +160,15 @@ class MusicSearchService:
         if not selected:
             return []
         key = "music|" + "|".join(normalize_text(value or "") for value in (artist, album, query))
+        executed = False
+        variants_tried = 0
 
         async def perform() -> list[SearchResult]:
+            nonlocal executed, variants_tried
+            executed = True
             accepted: dict[tuple[str, str], tuple[int, dict]] = {}
             for position, variant in enumerate(selected, start=1):
+                variants_tried = position
                 raw = await self.airdcpp.search_directories(variant)
                 scored = self.filter_and_score(raw, query, artist, album)
                 for score, item in scored:
@@ -169,7 +176,7 @@ class MusicSearchService:
                     if location not in accepted or score > accepted[location][0]:
                         accepted[location] = (score, item)
                 enough = len(accepted) >= self.settings.search_min_accepted_results
-                logger.info(
+                logger.debug(
                     "Musica variante %d/%d query=%r raw=%d validos=%d acumulados=%d decision=%s",
                     position,
                     len(selected),
@@ -186,7 +193,13 @@ class MusicSearchService:
             await self.repository.save_releases(results)
             return results
 
-        return await self.cache.get_or_create(key, perform)
+        results = await self.cache.get_or_create(key, perform)
+        elapsed = time.monotonic() - started
+        label = " - ".join(part for part in (artist, album) if part) or query or ""
+        source_info = f"{variants_tried}/{len(selected)} variantes" if executed else "caché"
+        noun = "resultado" if len(results) == 1 else "resultados"
+        logger.info("Búsqueda Música %r -> %d %s (%s, %.1fs)", label, len(results), noun, source_info, elapsed)
+        return results
 
     @staticmethod
     def _location(item: dict) -> tuple[str, str]:
@@ -249,7 +262,10 @@ class MusicSearchService:
             hits = int(item.get("hits", 0) or 0)
             score += min(hits, 10)
             accepted.append((score, item))
-        logger.info("Filtro de musica: raw=%d aceptados=%d descartados=%s", len(raw), len(accepted), rejected)
+        nonzero_rejected = {reason: count for reason, count in rejected.items() if count}
+        logger.debug(
+            "Filtro de musica: raw=%d aceptados=%d descartados=%s", len(raw), len(accepted), nonzero_rejected
+        )
         return accepted
 
     async def _build_results(self, items: list[dict], query: str | None, artist: str | None) -> list[SearchResult]:
@@ -302,7 +318,7 @@ class MusicSearchService:
             if info is not None:
                 codec, tracks, videos = info
                 if videos > tracks:
-                    logger.info("Musica: descartada %r (contiene video)", item.get("name"))
+                    logger.debug("Musica: descartada %r (contiene video)", item.get("name"))
                     continue
             name = str(item.get("name") or "")
             shown_artist = artist

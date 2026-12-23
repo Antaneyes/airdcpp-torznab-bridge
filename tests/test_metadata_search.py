@@ -960,3 +960,20 @@ async def test_homonymous_tv_series_do_not_collide_in_cache():
     assert [r.release_id for r in r_1980] == ["old"]
     assert [r.release_id for r in r_2024] == ["new"]
     assert air.calls == 2
+
+
+def test_season_folder_filter_accepts_confirmed_external_id_with_subtitle():
+    folder_filter = SearchService._season_folder_filter(
+        ["Cazadores de sombras", "Shadowhunters"],
+        "2016",
+        {"tvdb": "295837"},
+        season=2,
+    )
+    assert folder_filter({"name": "Cazadores de sombras {tvdb-295837}", "path": "/Series/Cazadores/"})
+    assert folder_filter(
+        {"name": "Cazadores de sombras - The Mortal Instruments {tvdb-295837}", "path": "/Series/Cazadores/"}
+    )
+    # No debe aceptar una carpeta genérica "Season 2" solo porque el ID esté en el path padre.
+    assert not folder_filter({"name": "Season 2", "path": "/Series/Cazadores de sombras {tvdb-295837}/Season 2/"})
+    # Y sí debe rechazar un ID externo en conflicto.
+    assert not folder_filter({"name": "Cazadores de sombras {tvdb-999999}", "path": "/Series/Cazadores/"})

@@ -1,10 +1,13 @@
 import hmac
+import logging
 import secrets
 from collections import OrderedDict
 
 from fastapi import HTTPException, Request, status
 
 from app.config import Settings
+
+logger = logging.getLogger("app.routers.general")
 
 
 class SessionStore:
@@ -44,6 +47,7 @@ def is_valid_api_key(supplied: str, settings: Settings) -> bool:
 
 def validate_api_key(request: Request, settings: Settings) -> None:
     if not is_valid_api_key(request.query_params.get("apikey", ""), settings):
+        logger.warning("Acceso rechazado en %s: API key inválida", request.url.path)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="API key inválida")
 
 

@@ -18,6 +18,15 @@ from app.services.metadata import MetadataClient
 from app.services.music import MusicSearchService
 from app.services.search import SearchService
 
+_QBIT_AUTH_PROBE_PATHS = frozenset(
+    {
+        "/api/v2/app/version",
+        "/api/v2/app/webapiVersion",
+        "/api/v2/app/webApiVersion",
+        "/api/v2/app/preferences",
+    }
+)
+
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     configured = settings or get_settings()
@@ -44,10 +53,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         application.state.search_service = SearchService(airdcpp, metadata, repository, cache, configured)
         application.state.music_service = MusicSearchService(airdcpp, repository, cache, configured)
         logger.info(
-            "AirDC++ Bridge v2 iniciado; database=%s music=%s", configured.db_path, configured.music_enabled
+            "AirDC++ Bridge v%s iniciado | airdcpp=%s save_path=%s categorias=%s musica=%s tmdb=%s log_level=%s",
+            __version__,
+            configured.airdcpp_url,
+            configured.save_path,
+            configured.download_categories,
+            "on" if configured.music_enabled else "off",
+            "on" if configured.tmdb_api_key.get_secret_value() else "off",
+            configured.log_level.upper(),
         )
-        yield
-        await http.aclose()
+        try:
+            yield
+        finally:
+            await http.aclose()
+            logger.info("AirDC++ Bridge detenido")
 
     application = FastAPI(
         title="AirDC++ Torznab/qBittorrent Bridge",
@@ -65,18 +84,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             response = await call_next(request)
         except Exception:
             logger.exception(
-                "request_id=%s method=%s path=%s error=unhandled", request_id, request.method, request.url.path
+                "HTTP 500 %s %s [req=%s] error no controlado",
+                request.method,
+                request.url.path,
+                request_id,
             )
             raise
         response.headers["X-Request-ID"] = request_id
-        logger.info(
-            "request_id=%s method=%s path=%s status=%s duration_ms=%.1f",
-            request_id,
-            request.method,
-            request.url.path,
-            response.status_code,
-            (time.monotonic() - started) * 1000,
-        )
+        duration_ms = (time.monotonic() - started) * 1000
+        status = response.status_code
+        path = request.url.path
+        if status == 400 or (status == 403 and path not in _QBIT_AUTH_PROBE_PATHS):
+            logger.warning("HTTP %s %s %s (%.1fms) [req=%s]", status, request.method, path, duration_ms, request_id)
+        else:
+            logger.debug("HTTP %s %s %s (%.1fms) [req=%s]", status, request.method, path, duration_ms, request_id)
         return response
 
     application.include_router(general.router)

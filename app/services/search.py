@@ -1,5 +1,6 @@
 import logging
 import re
+import time
 from datetime import UTC, datetime
 
 from app.config import Settings
@@ -113,11 +114,13 @@ class SearchService:
         season: int | None,
         episode: int | None,
     ) -> list[SearchResult]:
+        started = time.monotonic()
         category_family = (category or "").split(",", maxsplit=1)[0][:1]
         media_type = "tv" if season is not None or (category or "").startswith("5") else "movie"
         metadata = await self.metadata.details(query, imdb_id, tmdb_id, tvdb_id, media_type)
         titles = metadata.titles
         if not titles:
+            logger.info("Búsqueda sin resultados | tipo=%s sin títulos resolubles (q=%r)", media_type, query)
             return []
         year_match = _YEAR_IN_QUERY_RE.search(query or "")
         query_year = year_match.group(1) if year_match else None
@@ -149,9 +152,15 @@ class SearchService:
             else None
         )
 
+        executed = False
+        variants_tried = 0
+
         async def perform() -> list[SearchResult]:
+            nonlocal executed, variants_tried
+            executed = True
             collected: dict[str, tuple[int, str, SearchResult]] = {}
             for position, variant in enumerate(selected_variants, start=1):
+                variants_tried = position
                 if folder_filter is not None:
                     raw = await self.airdcpp.search(
                         [variant],
@@ -179,7 +188,7 @@ class SearchService:
                         duplicates += 1
                     collected[release_id] = entry
                 enough = len(collected) >= self.settings.search_min_accepted_results
-                logger.info(
+                logger.debug(
                     "Variante %d/%d query=%r raw=%d validos=%d duplicados=%d acumulados=%d decision=%s",
                     position,
                     len(selected_variants),
@@ -197,7 +206,7 @@ class SearchService:
             results = self._deduplicate_file_directories(filtered_results)
             self._infer_languages(results, metadata)
             self._normalize_arr_titles(results, metadata, media_type, year, season, episode)
-            logger.info(
+            logger.debug(
                 "Deduplicacion semantica: entrada=%d salida=%d eliminados=%d",
                 len(filtered_results),
                 len(results),
@@ -206,7 +215,37 @@ class SearchService:
             await self.repository.save_releases(results)
             return results
 
-        return await self.cache.get_or_create(key, perform)
+        results = await self.cache.get_or_create(key, perform)
+        elapsed = time.monotonic() - started
+        label = self._format_search_label(
+            media_type, metadata.canonical_title or titles[0], year or tv_first_air_year, season, episode, expected_ids
+        )
+        source_info = f"{variants_tried}/{len(selected_variants)} variantes" if executed else "caché"
+        noun = "resultado" if len(results) == 1 else "resultados"
+        logger.info("Búsqueda %s -> %d %s (%s, %.1fs)", label, len(results), noun, source_info, elapsed)
+        return results
+
+    @staticmethod
+    def _format_search_label(
+        media_type: str,
+        title: str,
+        year: str | None,
+        season: int | None,
+        episode: int | None,
+        expected_ids: dict[str, str],
+    ) -> str:
+        kind = "Serie" if media_type == "tv" else "Película"
+        parts = [f"{kind} {title!r}"]
+        if year and media_type == "movie":
+            parts.append(f"({year})")
+        if season is not None and episode is not None:
+            parts.append(f"S{season:02d}E{episode:02d}")
+        elif season is not None:
+            parts.append(f"S{season:02d}")
+        if expected_ids:
+            ids_str = " ".join(f"{k}={v}" for k, v in expected_ids.items())
+            parts.append(f"[{ids_str}]")
+        return " ".join(parts)
 
     @staticmethod
     def _expected_external_ids(
@@ -367,6 +406,8 @@ class SearchService:
                         continue
                     if words[index : index + plen] != phrase:
                         continue
+                    if id_matched:
+                        return True
                     next_index = index + plen
                     if next_index >= word_count:
                         return True
@@ -612,7 +653,10 @@ class SearchService:
                 score += 2
             accepted.append((score, normalized_name, result))
 
-        logger.info("Filtro de relevancia: raw=%d aceptados=%d descartados=%s", len(results), len(accepted), rejected)
+        nonzero_rejected = {reason: count for reason, count in rejected.items() if count}
+        logger.debug(
+            "Filtro de relevancia: raw=%d aceptados=%d descartados=%s", len(results), len(accepted), nonzero_rejected
+        )
         return accepted
 
     @staticmethod

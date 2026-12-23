@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -1255,4 +1256,224 @@ async def test_messy_tv_folders_mixed_explicit_nested_quality_multiep_and_number
     )
     assert specials is not None
     assert len(specials[0]) == 2
+    await http.aclose()
+
+
+async def test_issue19_zero_size_and_subfolder_only_series_folders():
+    """Issue #19: carpetas raíz con size=0 y sin archivos directos (solo subcarpetas) o sin DU."""
+    locations: dict[str, str] = {}
+    inspected_cids: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/v1/filelists" and request.method == "GET":
+            return httpx.Response(200, json=[])
+        if path == "/api/v1/filelists" and request.method == "POST":
+            payload = json.loads(request.content.decode())
+            cid = payload["user"]["cid"]
+            locations[cid] = payload["directory"]
+            inspected_cids.append(cid)
+            return httpx.Response(200, json={"id": cid})
+        if path.startswith("/api/v1/filelists/") and path.endswith("/directory") and request.method == "POST":
+            cid = path.split("/")[4]
+            locations[cid] = json.loads(request.content.decode())["list_path"]
+            return httpx.Response(204)
+        if path.startswith("/api/v1/filelists/") and "/items/" in path:
+            cid = path.split("/")[4]
+            loc = locations[cid]
+            if cid in {"CID-ZERO-SUBDIRS", "CID-ZERO-NODU", "CID-KNOWN-SIZE"}:
+                if loc == "/Series/Cazadores de sombras {tvdb-295837}/":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "list_path": loc,
+                            "items": [
+                                {
+                                    "name": "Temporada 1",
+                                    "path": f"{loc}Temporada 1/",
+                                    "size": 0,
+                                    "type": {"id": "directory", "files": 13, "directories": 0},
+                                },
+                                {
+                                    "name": "Temporada 2",
+                                    "path": f"{loc}Temporada 2/",
+                                    "size": 0,
+                                    "type": {"id": "directory", "files": 20, "directories": 0},
+                                },
+                                {
+                                    "name": "Temporada 3",
+                                    "path": f"{loc}Temporada 3/",
+                                    "size": 0,
+                                    "type": {"id": "directory", "files": 22, "directories": 0},
+                                },
+                            ],
+                        },
+                    )
+                if loc.endswith("/Temporada 2/"):
+                    return httpx.Response(
+                        200,
+                        json={
+                            "list_path": loc,
+                            "items": [
+                                {
+                                    "name": "Cazadores de sombras 2x01 [1080p WEB-DL Dual].mkv",
+                                    "size": 1500 * 1024**2,
+                                    "tth": "SH1",
+                                    "type": {"id": "file"},
+                                },
+                                {
+                                    "name": "Cazadores de sombras 2x02 [1080p WEB-DL Dual].mkv",
+                                    "size": 1600 * 1024**2,
+                                    "tth": "SH2",
+                                    "type": {"id": "file"},
+                                },
+                            ],
+                        },
+                    )
+            if cid == "CID-EXPLICIT-ZERO":
+                return httpx.Response(
+                    200,
+                    json={
+                        "list_path": loc,
+                        "items": [
+                            {
+                                "name": "Cazadores de sombras S02E01 1080p.mkv",
+                                "size": 1200 * 1024**2,
+                                "tth": "EX1",
+                                "type": {"id": "file"},
+                            },
+                            {
+                                "name": "Cazadores de sombras S02E02 1080p.mkv",
+                                "size": 1300 * 1024**2,
+                                "tth": "EX2",
+                                "type": {"id": "file"},
+                            },
+                        ],
+                    },
+                )
+        if path.startswith("/api/v1/filelists/") and request.method == "GET":
+            cid = path.split("/")[4]
+            return httpx.Response(200, json={"state": {"id": "loaded"}, "location": {"path": locations[cid]}})
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    client, http = make_client(handler)
+
+    # Caso A: carpeta raíz con size=0, files=0, directories=3 (exactamente como Issue #19)
+    raw_zero_subdirs = [
+        {
+            "id": 10,
+            "name": "Cazadores de sombras {tvdb-295837}",
+            "path": "/Series/Cazadores de sombras {tvdb-295837}/",
+            "size": 0,
+            "type": {"id": "directory", "files": 0, "directories": 3},
+            "users": {"count": 1, "user": {"cid": "CID-ZERO-SUBDIRS", "hub_url": "adc://hub"}},
+        }
+    ]
+    res_a = client._convert_results(
+        await client._inspect_ambiguous_season_folders(raw_zero_subdirs, "Cazadores de sombras", 2),
+        "Cazadores de sombras",
+        2,
+        (),
+    )
+    assert len(res_a) == 1
+    assert res_a[0].source_path == "/Series/Cazadores de sombras {tvdb-295837}/Temporada 2/"
+    assert res_a[0].size == 3100 * 1024**2
+    assert "S02" in res_a[0].name and "1080p" in res_a[0].name
+
+    # Caso B: peer DC++/NMDC sin extensión DU (size=0, files=0, directories=0)
+    raw_zero_nodu = [
+        {
+            "id": 11,
+            "name": "Cazadores de sombras {tvdb-295837}",
+            "path": "/Series/Cazadores de sombras {tvdb-295837}/",
+            "size": 0,
+            "type": {"id": "directory", "files": 0, "directories": 0},
+            "users": {"count": 1, "user": {"cid": "CID-ZERO-NODU", "hub_url": "adc://hub"}},
+        }
+    ]
+    res_b = client._convert_results(
+        await client._inspect_ambiguous_season_folders(raw_zero_nodu, "Cazadores de sombras", 2),
+        "Cazadores de sombras",
+        2,
+        (),
+    )
+    assert len(res_b) == 1
+    assert res_b[0].source_path == "/Series/Cazadores de sombras {tvdb-295837}/Temporada 2/"
+
+    # Caso C: carpeta explícita de temporada con size=0 también se inspecciona para obtener tamaño real
+    raw_explicit_zero = [
+        {
+            "id": 12,
+            "name": "Cazadores de sombras S02",
+            "path": "/Series/Cazadores de sombras S02/",
+            "size": 0,
+            "type": {"id": "directory", "files": 0, "directories": 0},
+            "users": {"count": 1, "user": {"cid": "CID-EXPLICIT-ZERO", "hub_url": "adc://hub"}},
+        }
+    ]
+    res_c = client._convert_results(
+        await client._inspect_ambiguous_season_folders(raw_explicit_zero, "Cazadores de sombras", 2),
+        "Cazadores de sombras",
+        2,
+        (),
+    )
+    assert len(res_c) == 1
+    assert res_c[0].size == 2500 * 1024**2
+
+    # Regresiones: carpeta pequeña conocida (25 MB) y carpeta con 1 archivo sin subcarpetas siguen descartándose
+    inspected_cids.clear()
+    raw_junk = [
+        {
+            "id": 13,
+            "name": "Cazadores de sombras",
+            "path": "/Series/Cazadores de sombras/",
+            "size": 25 * 1024**2,
+            "type": {"id": "directory", "files": 5, "directories": 0},
+            "users": {"count": 1, "user": {"cid": "CID-SMALL", "hub_url": "adc://hub"}},
+        },
+        {
+            "id": 14,
+            "name": "Cazadores de sombras",
+            "path": "/Series/Cazadores de sombras/",
+            "size": 2 * 1024**3,
+            "type": {"id": "directory", "files": 1, "directories": 0},
+            "users": {"count": 1, "user": {"cid": "CID-SINGLE", "hub_url": "adc://hub"}},
+        },
+        {
+            "id": 15,
+            "name": "Cazadores de sombras",
+            "path": "/Series/Cazadores de sombras/",
+            "size": 0,
+            "type": {"id": "directory", "files": 1, "directories": 0},
+            "users": {"count": 1, "user": {"cid": "CID-SINGLE-ZERO", "hub_url": "adc://hub"}},
+        },
+    ]
+    await client._inspect_ambiguous_season_folders(raw_junk, "Cazadores de sombras", 2)
+    assert inspected_cids == []
+
+    # Prioridad: con season_inspect_max=1, las carpetas con size > 0 tienen prioridad sobre size == 0
+    client.settings.season_inspect_max = 1
+    inspected_cids.clear()
+    raw_prio = [
+        {
+            "id": 16,
+            "name": "Cazadores de sombras {tvdb-295837}",
+            "path": "/Series/Cazadores de sombras {tvdb-295837}/",
+            "size": 0,
+            "type": {"id": "directory", "files": 0, "directories": 3},
+            "users": {"count": 1, "user": {"cid": "CID-ZERO-SUBDIRS", "hub_url": "adc://hub"}},
+        },
+        {
+            "id": 17,
+            "name": "Cazadores de sombras {tvdb-295837}",
+            "path": "/Series/Cazadores de sombras {tvdb-295837}/",
+            "size": 40 * 1024**3,
+            "type": {"id": "directory", "files": 55, "directories": 3},
+            "users": {"count": 1, "user": {"cid": "CID-KNOWN-SIZE", "hub_url": "adc://hub"}},
+        },
+    ]
+    await client._inspect_ambiguous_season_folders(raw_prio, "Cazadores de sombras", 2)
+    assert inspected_cids == ["CID-KNOWN-SIZE"]
     await http.aclose()
