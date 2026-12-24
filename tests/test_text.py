@@ -1,6 +1,7 @@
 from app.utils.text import (
     clean_search_pattern,
     detect_languages,
+    diacritic_agnostic_pattern,
     episode_markers,
     is_multi_season_name,
     normalize_text,
@@ -15,13 +16,26 @@ def test_normalization_and_variants():
     assert normalize_text("La Casa de Papel") == "la casa de papel"
     assert clean_search_pattern("Show.Name (2024) [WEB] S01") == "Show Name"
     assert strip_diacritics("Qué vida más triste") == "Que vida mas triste"
-    assert search_variants(["Qué vida más triste"]) == ["Qué vida más triste", "Que vida mas triste"]
+    assert search_variants(["Qué vida más triste"]) == ["vida triste", "Qué vida más triste"]
     assert search_variants(["Película Larga"], "2024") == [
+        "cula Larga 2024",
         "Película Larga 2024",
-        "Pelicula Larga 2024",
+        "cula Larga",
         "Película Larga",
-        "Pelicula Larga",
     ]
+    # Reglas de seguridad de diacritic_agnostic_pattern (casos válidos y fallbacks cortos)
+    assert diacritic_agnostic_pattern("Tiburón 1975") == "Tibur 1975"
+    assert diacritic_agnostic_pattern("Misión imposible 2023") == "Misi imposible 2023"
+    assert diacritic_agnostic_pattern("Ángeles y demonios 2009") == "ngeles y demonios 2009"
+    assert diacritic_agnostic_pattern("El último samurái 2003") == "El ltimo samur 2003"
+    assert diacritic_agnostic_pattern("Cómo entrenar a tu dragón 2010") == "entrenar a tu drag 2010"
+    assert diacritic_agnostic_pattern("Amélie 2001") is None
+    assert diacritic_agnostic_pattern("Río 2011") is None
+    assert diacritic_agnostic_pattern("La misión 1986") is None
+    assert diacritic_agnostic_pattern("Días felices") is None
+    assert diacritic_agnostic_pattern("El señor de los anillos 2001") is None
+    assert search_variants(["Amélie"], "2001") == ["Amélie 2001", "Amelie 2001", "Amélie", "Amelie"]
+    assert search_variants(["Río"], "2011") == ["Río 2011", "Rio 2011", "Río", "Rio"]
     assert title_roots(["Atlantis: El imperio perdido", "Atlantis: The Lost Empire"]) == ["Atlantis"]
     assert title_roots(["Atlantis The Lost Empire 2001"]) == ["Atlantis"]
     assert search_variants(["Atlantis: El imperio perdido", "Atlantis: The Lost Empire"], "2001")[:3] == [

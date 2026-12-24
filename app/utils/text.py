@@ -145,6 +145,56 @@ def _strip_diacritics_keep_enie(value: str) -> str:
     return strip_diacritics(protected).replace("\ue000", "ñ").replace("\ue001", "Ñ")
 
 
+def diacritic_agnostic_pattern(pattern: str) -> str | None:
+    """Genera una consulta ADC por subcadenas que casa con y sin tildes en 1 sola búsqueda.
+
+    En ADC/AirDC++, cada término se busca como subcadena literal sin plegar tildes.
+    Reemplazando cada palabra acentuada por su fragmento sin tilde más largo (>=4 letras,
+    conservando ñ/Ñ), una sola búsqueda recupera a la vez versiones con y sin tilde.
+    Devuelve ``None`` si el patrón no tiene tildes o quedaría demasiado corto/genérico.
+    """
+    words = pattern.split()
+    out_words: list[str] = []
+    changed = False
+    dropped = 0
+    for word in words:
+        word_no_enie = word.replace("ñ", "n").replace("Ñ", "N")
+        if word_no_enie == strip_diacritics(word_no_enie):
+            out_words.append(word)
+            continue
+        changed = True
+        parts: list[str] = []
+        buf: list[str] = []
+        for ch in word:
+            if ch in "ñÑ" or ch == strip_diacritics(ch):
+                buf.append(ch)
+            elif buf:
+                parts.append("".join(buf))
+                buf = []
+        if buf:
+            parts.append("".join(buf))
+        best = max(parts, key=len) if parts else ""
+        if len(best) >= 4:
+            out_words.append(best)
+        else:
+            dropped += 1
+
+    if not changed:
+        return None
+    alpha_words = [w for w in out_words if any(c.isalpha() for c in w)]
+    meaningful = [w for w in alpha_words if len(w) >= 3]
+    strong = [w for w in meaningful if len(w) >= 4]
+    has_year = any(_YEAR_FULL_RE.fullmatch(w) for w in out_words)
+    if not strong:
+        return None
+    if len(meaningful) == 1:
+        # Con una sola palabra útil: exigir >=5 letras y no aceptar si además se omitió
+        # otra palabra del título sin año (evita consultas genéricas de 1 sola palabra).
+        if len(meaningful[0]) < 5 or (dropped > 0 and not has_year):
+            return None
+    return " ".join(out_words)
+
+
 def strip_diacritics(value: str) -> str:
     """Elimina diacríticos sin alterar el resto de la consulta enviada al hub."""
     if not value:
@@ -272,24 +322,29 @@ def search_variants(titles: list[str], year: str | None = None) -> list[str]:
         semantic_variants = _dedup_semantic(tv_titles + multi_roots + short_roots, seen_semantic)
         blocks = [semantic_variants[:2], semantic_variants[2:]]
 
-    # ADC compara los términos en cada cliente remoto sin plegar tildes. Emitimos por bloques:
-    # primero los títulos principales originales (p. ej. español + inglés) y enseguida sus
-    # versiones sin tildes (conservando ñ), para que una tilde no desplace al título inglés
-    # ni quede fuera del cupo de búsqueda interactiva.
+    # ADC busca cada término como subcadena literal sin plegar tildes. Cuando un título
+    # con tilde admite una subcadena segura (>=4 letras, >=5 si es palabra única), esa
+    # sola búsqueda recupera a la vez resultados con y sin tilde en el primer intento;
+    # el título exacto queda detrás como red de seguridad y, si no cabe subcadena
+    # (p. ej. "Amélie", "Río"), se emite el par original + sin tilde (conservando ñ).
     variants: list[str] = []
     seen: set[str] = set()
+
+    def _add(candidate: str) -> None:
+        key = " ".join(candidate.casefold().split())
+        if key and key not in seen:
+            seen.add(key)
+            variants.append(candidate)
+
     for block in blocks:
-        for variant in block:
-            key = " ".join(variant.casefold().split())
-            if key and key not in seen:
-                seen.add(key)
-                variants.append(variant)
-        for variant in block:
-            stripped = _strip_diacritics_keep_enie(variant)
-            key = " ".join(stripped.casefold().split())
-            if key and key not in seen:
-                seen.add(key)
-                variants.append(stripped)
+        agnostics = [diacritic_agnostic_pattern(candidate) for candidate in block]
+        for candidate, agnostic in zip(block, agnostics, strict=True):
+            _add(agnostic if agnostic is not None else candidate)
+        for candidate, agnostic in zip(block, agnostics, strict=True):
+            if agnostic is not None:
+                _add(candidate)
+            else:
+                _add(_strip_diacritics_keep_enie(candidate))
     return variants
 
 

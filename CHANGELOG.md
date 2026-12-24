@@ -2,6 +2,12 @@
 
 All notable changes are documented here. This project follows semantic versioning.
 
+## [2.2.4] - 2026-12-24
+
+### Added
+
+- **Diacritic-agnostic ADC substring search (`diacritic_agnostic_pattern`):** Because ADC peers match search tokens as literal case-insensitive substrings without accent folding, `search_variants()` now splits accented words (preserving `ñ`/`Ñ`) into their longest unaccented fragment when safe (`>= 4` chars per fragment, `>= 5` chars when it is the sole meaningful word, and never dropping words down to a single yearless word). A single hub query (e.g. `Tibur 1975`, `Misi imposible 2023`, `Entrega al mite 2026`) now returns **both** accented and unaccented releases simultaneously—cutting hub search time in half and allowing `max_variants=2` (e.g. RSS) to cover Spanish accented + Spanish unaccented + English in 2 searches—while keeping the exact accented title behind as a safety fallback and automatically falling back to accented + unaccented pairs for short titles (`Amélie`, `Río`, `La misión`).
+
 ## [2.2.3] - 2026-12-24
 
 ### Fixed

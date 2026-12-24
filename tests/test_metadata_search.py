@@ -1028,26 +1028,26 @@ def test_has_latin_script_rejects_non_latin_with_digits_and_search_variants_bloc
     godzilla = search_variants(["Godzilla Minus Zero", "ゴジラ-0.0"], "2026")
     assert godzilla == ["Godzilla Minus Zero 2026", "Godzilla Minus Zero"]
 
-    # Tildes por bloques: primero español + inglés del bloque principal, luego español sin tilde.
+    # Subcadena agnóstica de tildes primero (cubre con+sin tilde en 1 búsqueda), luego inglés y red de seguridad.
     runner = search_variants(["Entrega al límite", "Runner"], "2026")
     assert runner[:4] == [
-        "Entrega al límite 2026",
+        "Entrega al mite 2026",
         "Runner 2026",
-        "Entrega al limite 2026",
-        "Entrega al límite",
+        "Entrega al límite 2026",
+        "Entrega al mite",
     ]
 
-    # La ñ se conserva al quitar tildes para no quemar consultas con 'senor' (0 resultados en ADC).
+    # La ñ se conserva intacta para no quemar consultas con 'senor' (0 resultados en ADC).
     lotr = search_variants(["El señor de los anillos", "The Lord of the Rings"], "2001")
     assert all("senor" not in v.lower() for v in lotr)
     assert lotr[:2] == ["El señor de los anillos 2001", "The Lord of the Rings 2001"]
 
-    # Series con tildes: español + inglés primero, luego español sin tilde dentro de los 4 primeros slots.
+    # Series con tildes: subcadena agnóstica + inglés en los 2 primeros slots, exacto detrás como fallback.
     himym = search_variants(["Cómo conocí a vuestra madre", "How I Met Your Mother"])
     assert himym[:3] == [
-        "Cómo conocí a vuestra madre",
+        "conoc a vuestra madre",
         "How I Met Your Mother",
-        "Como conoci a vuestra madre",
+        "Cómo conocí a vuestra madre",
     ]
 
 
@@ -1091,9 +1091,9 @@ async def test_episode_search_interleaves_sxee_for_primary_titles():
     results = await service.search(None, "5000", None, None, "370000", 7, 2)
     assert seen_variants == [
         "Bright Minds S07E02",
-        "Astrid et Raphaëlle S07E02",
+        "Astrid et Rapha S07E02",
         "Bright Minds 7x02",
-        "Astrid et Raphaëlle 7x02",
+        "Astrid et Rapha 7x02",
     ]
     assert len(results) == 1
     assert "1080p" in results[0].name
