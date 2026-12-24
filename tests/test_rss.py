@@ -858,3 +858,217 @@ async def test_rss_hardening_partial_sync_lock_passive_cutoff_and_zero_size_cach
     assert 'name="category" value="3000"' in xml_audio
     assert 'name="category" value="3040"' in xml_audio
     assert 'name="category" value="3010"' in xml_audio
+
+
+async def test_rss_anti_starvation_variant_rotation_multicat_tier_diversity_and_queue_skip(tmp_path):
+    from app.services.rss import VirtualRssService
+
+    now = int(time.time())
+    repo = Repository(tmp_path / "adv.db")
+    await repo.initialize()
+
+    # 1. Anti-starvation: dos items ya revisados (check_count=1); el antiguo más vencido gana al reciente,
+    #    pero un item nuevo (check_count=0) siempre pasa por delante de ambos.
+    recent_checked = WatchlistItem(
+        target_key="movie:tmdb:10",
+        source="arr",
+        media_type="movie",
+        category="2000",
+        title="Recent Movie",
+        tmdb_id="10",
+        released_at=now - 86400,
+        created_at=now - 86400,
+        next_check_at=now - 60,  # vencido hace 1 min
+        check_count=1,
+    )
+    old_overdue = WatchlistItem(
+        target_key="movie:tmdb:20",
+        source="arr",
+        media_type="movie",
+        category="2000",
+        title="Old Movie",
+        tmdb_id="20",
+        released_at=now - 400 * 86400,
+        created_at=now - 400 * 86400,
+        next_check_at=now - 5 * 86400,  # vencido hace 5 días
+        check_count=1,
+    )
+    await repo.sync_arr_watchlist([recent_checked, old_overdue], {"movie"}, now)
+    first_due = await repo.next_due_watchlist_item(now)
+    assert first_due is not None and first_due.target_key == "movie:tmdb:20"
+
+    # Añadir uno nunca revisado (check_count=0) -> debe tener prioridad sobre los ya revisados
+    brand_new = WatchlistItem(
+        target_key="movie:tmdb:30",
+        source="arr",
+        media_type="movie",
+        category="2000",
+        title="Brand New",
+        tmdb_id="30",
+        released_at=now - 3600,
+        created_at=now,
+        next_check_at=now - 10,
+        check_count=0,
+    )
+    await repo.sync_arr_watchlist([recent_checked, old_overdue, brand_new], {"movie"}, now)
+    first_due2 = await repo.next_due_watchlist_item(now)
+    assert first_due2 is not None and first_due2.target_key == "movie:tmdb:30"
+
+    # Cambio de RSS_MIN_MISSING_AGE_HOURS actualiza next_check_at para check_count=0 con released_at>0
+    brand_new_updated = brand_new.model_copy(update={"next_check_at": now + 7200})
+    await repo.sync_arr_watchlist([recent_checked, old_overdue, brand_new_updated], {"movie"}, now)
+    stored_bn = await repo.get_watchlist_item("movie:tmdb:30")
+    assert stored_bn is not None and stored_bn.next_check_at == now + 7200
+
+    # 2. Rotación de variantes en RSS (check_count par -> SxxExx, impar -> SxEE) sin consultas extra
+    settings = Settings(data_dir=tmp_path / "rot", testing=True, rss_enabled=True, rss_max_variants=2)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        seen_patterns: list[list[str]] = []
+
+        async def fake_details(*_args, **_kwargs):
+            return MediaMetadata(titles=["Bright Minds", "Astrid et Raphaëlle"], year="2020")
+
+        async def fake_airdcpp_search(patterns, *_args, **_kwargs):
+            seen_patterns.append(list(patterns))
+            return []
+
+        async def fake_has_hub():
+            return True
+
+        app.state.search_service.metadata.details = fake_details
+        app.state.airdcpp.search = fake_airdcpp_search
+        app.state.airdcpp.has_connected_hub = fake_has_hub
+
+        ep_item = WatchlistItem(
+            target_key="tv:tvdb:361330:s07e05",
+            source="arr",
+            media_type="tv",
+            category="5000",
+            title="Astrid: Murder in Paris",
+            tvdb_id="361330",
+            season=7,
+            episode=5,
+            released_at=now - 86400,
+            created_at=now - 86400,
+            next_check_at=now - 60,
+            check_count=0,
+        )
+        await app.state.repository.sync_arr_watchlist([ep_item], {"tv"}, now)
+        # Intento 0 (par): S07E05
+        await app.state.rss_service.check_one_due_item(target_key=ep_item.target_key)
+        # Intento 1 (impar): rota a 7x05!
+        await app.state.rss_service.check_one_due_item(target_key=ep_item.target_key)
+        flat = [p[0] for p in seen_patterns]
+        assert any("S07E05" in p for p in flat[:2])
+        assert any("7x05" in p for p in flat[2:4])
+
+        # 3. Multi-categoría y t=search genérico en Torznab RSS (Prowlarr/agregadores)
+        r_mov = SearchResult(release_id="1" * 40, name="Film (2025) 1080p WEB-DL SPANISH.mkv", size=5 * 1024**3)
+        r_tv = SearchResult(release_id="2" * 40, name="Show (2025) S01E01 1080p WEB-DL SPANISH.mkv", size=2 * 1024**3)
+        wl_m = WatchlistItem(target_key="movie:tmdb:1", source="arr", media_type="movie", category="2000", title="Film")
+        wl_t = WatchlistItem(
+            target_key="tv:tvdb:2:s01e01", source="arr", media_type="tv", category="5000", title="Show"
+        )
+        await app.state.repository.record_rss_results(wl_m, [r_mov], now)
+        await app.state.repository.record_rss_results(wl_t, [r_tv], now)
+
+        resp_all = client.get("/api?t=search")
+        assert resp_all.status_code == 200
+        assert "Film (2025)" in resp_all.text and "Show (2025)" in resp_all.text
+
+        resp_multi = client.get("/api?t=search&cat=2000,5000")
+        assert "Film (2025)" in resp_multi.text and "Show (2025)" in resp_multi.text
+
+        resp_only_tv = client.get("/api?t=tvsearch&cat=5000")
+        assert "Show (2025)" in resp_only_tv.text and "Film (2025)" not in resp_only_tv.text
+
+    # 4. Diversidad de calidad (Remux/WEB-DL/mHD) + idioma en _curate_rss_results
+    gib = 1024**3
+    mixed = [
+        SearchResult(
+            release_id=f"m{i}" * 20,
+            name=f"Matrix (1999) [1080p mHD v{i}] SPANISH.mkv",
+            size=3 * gib,
+            languages=["Spanish"],
+        )
+        for i in range(5)
+    ] + [
+        SearchResult(
+            release_id="r" * 40,
+            name="Matrix (1999) [BDRemux 1080p] SPANISH.mkv",
+            size=32 * gib,
+            languages=["Spanish"],
+        ),
+        SearchResult(
+            release_id="w" * 40,
+            name="Matrix (1999) [WEB-DL 1080p] SPANISH.mkv",
+            size=8 * gib,
+            languages=["Spanish"],
+        ),
+        SearchResult(
+            release_id="e" * 40,
+            name="Matrix (1999) [WEB-DL 1080p] ENG.mkv",
+            size=9 * gib,
+            languages=["English"],
+        ),
+    ]
+    curated = VirtualRssService._curate_rss_results(mixed, limit=4)
+    names = [r.name for r in curated]
+    assert len(curated) == 4
+    assert any("BDRemux" in n for n in names)
+    assert any("WEB-DL 1080p] SPANISH" in n for n in names)
+    assert any("ENG" in n for n in names)
+
+    # 5. Omitir descargas activas en cola de *arr (pero NO omitir descargas atascadas con warning)
+    old_iso = (datetime.now(UTC) - timedelta(days=3)).isoformat().replace("+00:00", "Z")
+    settings_q = Settings(
+        data_dir=tmp_path / "qskip",
+        testing=True,
+        rss_enabled=True,
+        rss_arr_instances=SecretStr("radarr|http://radarr.local|K1"),
+    )
+    app_q = create_app(settings_q)
+    with TestClient(app_q):
+        rss_q = app_q.state.rss_service
+
+        async def fake_q_get(_url, _key, path):
+            if path == "/api/v3/movie":
+                return [
+                    {
+                        "id": 1,
+                        "title": "Active Download",
+                        "year": 2026,
+                        "tmdbId": 101,
+                        "monitored": True,
+                        "hasFile": False,
+                        "isAvailable": True,
+                        "status": "released",
+                        "digitalRelease": old_iso,
+                    },
+                    {
+                        "id": 2,
+                        "title": "Stuck Warning Download",
+                        "year": 2026,
+                        "tmdbId": 102,
+                        "monitored": True,
+                        "hasFile": False,
+                        "isAvailable": True,
+                        "status": "released",
+                        "digitalRelease": old_iso,
+                    },
+                ]
+            if "/queue" in path:
+                return {
+                    "records": [
+                        {"movieId": 1, "status": "downloading", "trackedDownloadStatus": "ok"},
+                        {"movieId": 2, "status": "downloading", "trackedDownloadStatus": "warning"},
+                    ]
+                }
+            return {}
+
+        rss_q._arr_get = fake_q_get
+        total_q, _ = await rss_q.sync_arr_wanted()
+        assert total_q == 1
+        assert await app_q.state.repository.get_watchlist_item("movie:tmdb:101") is None
+        assert await app_q.state.repository.get_watchlist_item("movie:tmdb:102") is not None

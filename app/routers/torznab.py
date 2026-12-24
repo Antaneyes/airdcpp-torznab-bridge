@@ -12,6 +12,30 @@ logger = logging.getLogger(__name__)
 _VALIDATION_PUB_DATE = 1704067200  # 2024-01-01T00:00:00Z fijo para no alterar RSS Sync
 
 
+def _rss_category_families(t: str, cat: str | None, parsed_season: int | None, music_enabled: bool) -> list[str]:
+    if parsed_season is not None or t == "tvsearch":
+        return ["5000"]
+    if t in {"music", "audio"}:
+        return ["3000"] if music_enabled else []
+    if t in {"movie", "movie-search"}:
+        return ["2000"]
+    if cat:
+        families: list[str] = []
+        for raw in cat.split(","):
+            token = raw.strip()
+            if not token:
+                continue
+            fam = result_category(token)
+            if fam == "3000" and not music_enabled:
+                continue
+            if fam not in families:
+                families.append(fam)
+        if families:
+            return families
+    # t=search sin cat explícito (p. ej. Prowlarr/agregadores): devolver todas las familias activas.
+    return ["2000", "5000", "3000"] if music_enabled else ["2000", "5000"]
+
+
 def _parse_optional_non_negative_int(value: str | None) -> tuple[int | None, bool]:
     if value is None or not value.strip():
         return None, True
@@ -68,8 +92,8 @@ async def torznab(
         start = parsed_offset or 0
         page_limit = min(parsed_limit, 1000) if parsed_limit is not None else 100
         if settings.rss_enabled:
-            cat_family = result_category(effective_cat, parsed_season)
-            rss_items, total = await request.app.state.repository.list_rss_items(cat_family, start, page_limit)
+            cat_families = _rss_category_families(t, cat, parsed_season, settings.music_enabled)
+            rss_items, total = await request.app.state.repository.list_rss_items(cat_families, start, page_limit)
             if rss_items or start > 0:
                 xml = rss_feed_xml(
                     rss_items,

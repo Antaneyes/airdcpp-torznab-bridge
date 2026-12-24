@@ -379,17 +379,40 @@ class VirtualRssService:
         response.raise_for_status()
         return response.json()
 
+    async def _fetch_active_queue_ids(self, url: str, api_key: str, api_ver: str, id_field: str) -> set[int]:
+        """Devuelve IDs actualmente descargando o en cola sin avisos en *arr para no duplicar búsquedas."""
+        try:
+            data = await self._arr_get(url, api_key, f"/api/{api_ver}/queue?page=1&pageSize=250")
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            return set()
+        records = data.get("records", []) if isinstance(data, dict) else []
+        active: set[int] = set()
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            status_low = str(rec.get("status") or "").lower()
+            tracked_status = str(rec.get("trackedDownloadStatus") or "ok").lower()
+            if status_low in {"downloading", "queued"} and tracked_status not in {"warning", "error"}:
+                raw_id = rec.get(id_field)
+                if raw_id is not None:
+                    with contextlib.suppress(TypeError, ValueError):
+                        active.add(int(raw_id))
+        return active
+
     async def _fetch_radarr_missing(
         self, url: str, api_key: str, now: int, grace_seconds: int
     ) -> list[WatchlistItem]:
         movies = await self._arr_get(url, api_key, "/api/v3/movie")
         if not isinstance(movies, list):
             return []
+        active_movie_ids = await self._fetch_active_queue_ids(url, api_key, "v3", "movieId")
         items: list[WatchlistItem] = []
         for movie in movies:
             if not isinstance(movie, dict):
                 continue
             if not movie.get("monitored") or movie.get("hasFile"):
+                continue
+            if movie.get("id") is not None and int(movie["id"]) in active_movie_ids:
                 continue
             if not movie.get("isAvailable") or str(movie.get("status") or "").lower() in {"announced", "tba"}:
                 continue
@@ -501,10 +524,14 @@ class VirtualRssService:
             if len(missing_records) >= int(data.get("totalRecords", 0) or 0) or len(batch) < 250:
                 break
 
+        active_ep_ids = await self._fetch_active_queue_ids(url, api_key, "v3", "episodeId")
+
         # Agrupar episodios emitidos faltantes por (seriesId, seasonNumber)
         grouped: dict[tuple[int, int], list[tuple[int, int]]] = {}
         for rec in missing_records:
             if not rec.get("monitored") or rec.get("hasFile"):
+                continue
+            if rec.get("id") is not None and int(rec["id"]) in active_ep_ids:
                 continue
             sid = rec.get("seriesId")
             season = rec.get("seasonNumber")
@@ -690,10 +717,13 @@ class VirtualRssService:
     ) -> list[WatchlistItem]:
         data = await self._arr_get(url, api_key, "/api/v1/wanted/missing?page=1&pageSize=250&includeArtist=true")
         records = data.get("records", []) if isinstance(data, dict) else []
+        active_album_ids = await self._fetch_active_queue_ids(url, api_key, "v1", "albumId")
         items: list[WatchlistItem] = []
         seen_keys: set[str] = set()
         for rec in records:
             if not isinstance(rec, dict) or not rec.get("monitored"):
+                continue
+            if rec.get("id") is not None and int(rec["id"]) in active_album_ids:
                 continue
             album = str(rec.get("title") or "").strip()
             artist_obj = rec.get("artist")
@@ -802,6 +832,7 @@ class VirtualRssService:
                     query_arg: str | None = f"{usable_title} ({item.year})"
                 else:
                     query_arg = usable_title or None
+                variant_offset = self.settings.rss_max_variants if item.check_count % 2 == 1 else 0
                 results = await self.search_service.search(
                     query_arg,
                     item.category,
@@ -811,6 +842,7 @@ class VirtualRssService:
                     item.season,
                     item.episode,
                     max_variants=self.settings.rss_max_variants,
+                    variant_offset=variant_offset,
                     background=True,
                     season_inspect_max=self.settings.rss_season_inspect_max,
                 )
@@ -895,23 +927,59 @@ class VirtualRssService:
         return selected
 
     @staticmethod
+    def _quality_tier(name: str, size: int = 0) -> str:
+        low = name.lower()
+        if "remux" in low:
+            return "remux"
+        if "web-dl" in low or "webdl" in low or "webrip" in low:
+            return "web"
+        if "mhd" in low or "microhd" in low or (0 < size <= 10 * 1024**3 and "1080p" in low):
+            return "compact"
+        if "bluray" in low or "blu-ray" in low or "bdrip" in low or "uhdrip" in low:
+            return "bluray"
+        return "other"
+
+    @staticmethod
     def _pick_balanced_by_language(bucket: list, quota: int) -> list:
-        """Equilibra idiomas dentro de un mismo nivel de calidad (round-robin) sin perder orden."""
+        """Equilibra idiomas y tipos de fuente (Remux/BluRay/WEB-DL/mHD) dentro de cada resolución."""
         if len(bucket) <= quota:
             return bucket
-        groups: dict[str, list] = {}
-        for res in bucket:
+        tier_rank = {"remux": 0, "bluray": 1, "web": 2, "compact": 3, "other": 4}
+        ordered = sorted(
+            bucket,
+            key=lambda r: (tier_rank.get(VirtualRssService._quality_tier(r.name, int(r.size)), 4), -int(r.size)),
+        )
+        groups: dict[tuple[str, str], list] = {}
+        for res in ordered:
             langs = getattr(res, "languages", None) or ()
             lang_key = str(langs[0]).lower() if langs else ""
-            groups.setdefault(lang_key, []).append(res)
+            tier = VirtualRssService._quality_tier(res.name, int(res.size))
+            groups.setdefault((lang_key, tier), []).append(res)
         if len(groups) <= 1:
-            return bucket[:quota]
+            return ordered[:quota]
+        # Alternar idiomas primero para que un solo idioma con varios tiers no desplace a otro idioma.
+        by_lang: dict[str, list[list]] = {}
+        for (lang_key, _), queue in groups.items():
+            by_lang.setdefault(lang_key, []).append(queue)
+        lang_queues: list[list] = []
+        for tier_queues in by_lang.values():
+            interleaved: list = []
+            idx = 0
+            while True:
+                progressed = False
+                for tq in tier_queues:
+                    if idx < len(tq):
+                        interleaved.append(tq[idx])
+                        progressed = True
+                if not progressed:
+                    break
+                idx += 1
+            lang_queues.append(interleaved)
         picked: list = []
-        queues = list(groups.values())
         idx = 0
         while len(picked) < quota:
             progressed = False
-            for queue in queues:
+            for queue in lang_queues:
                 if idx < len(queue):
                     picked.append(queue[idx])
                     progressed = True

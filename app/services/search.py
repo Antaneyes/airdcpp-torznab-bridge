@@ -115,6 +115,7 @@ class SearchService:
         episode: int | None,
         *,
         max_variants: int | None = None,
+        variant_offset: int = 0,
         background: bool = False,
         season_inspect_max: int | None = None,
     ) -> list[SearchResult]:
@@ -146,7 +147,17 @@ class SearchService:
                 + [f"{variant} {season}x{episode:02d}" for variant in rest]
             )
         variant_limit = self.settings.search_max_variants if max_variants is None else max_variants
-        selected_variants = variants[:variant_limit]
+        if variant_offset > 0 and len(variants) > variant_limit:
+            rotated = variants[variant_offset : variant_offset + variant_limit]
+            if len(rotated) < variant_limit:
+                for v in variants:
+                    if v not in rotated:
+                        rotated.append(v)
+                        if len(rotated) >= variant_limit:
+                            break
+            selected_variants = rotated
+        else:
+            selected_variants = variants[:variant_limit]
         # Compartir caché por las variantes resueltas evita repetir la misma búsqueda
         # cuando Sonarr/Radarr reintenta con q="..." justo tras buscar por tvdbid/imdbid.
         key = "|".join(

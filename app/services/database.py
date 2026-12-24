@@ -491,7 +491,7 @@ class Repository:
                             WHEN rss_watchlist.released_at = 0 AND excluded.released_at > 0
                                 THEN excluded.next_check_at
                             WHEN rss_watchlist.check_count = 0
-                                AND rss_watchlist.released_at != excluded.released_at
+                                AND (excluded.released_at > 0 OR rss_watchlist.released_at != excluded.released_at)
                                 THEN excluded.next_check_at
                             ELSE rss_watchlist.next_check_at
                         END,
@@ -598,7 +598,7 @@ class Repository:
                     WHERE next_check_at <= ?
                     ORDER BY
                         CASE WHEN check_count = 0 THEN 0 ELSE 1 END,
-                        released_at DESC,
+                        CASE WHEN check_count = 0 THEN -released_at ELSE next_check_at END ASC,
                         next_check_at ASC
                     LIMIT 1""",
                     (now,),
@@ -705,27 +705,40 @@ class Repository:
         return new_count
 
     async def list_rss_items(
-        self, category_family: str, offset: int = 0, limit: int = 100
+        self,
+        category_family: str | list[str] | tuple[str, ...] | set[str],
+        offset: int = 0,
+        limit: int = 100,
     ) -> tuple[list[RssFeedItem], int]:
+        families = [category_family] if isinstance(category_family, str) else sorted(set(category_family))
+        if not families:
+            return [], 0
+        placeholders = ",".join("?" for _ in families)
         async with self._connect() as db:
             db.row_factory = aiosqlite.Row
             total_row = await (
-                await db.execute("SELECT COUNT(*) FROM rss_items WHERE category=?", (category_family,))
+                await db.execute(
+                    f"""SELECT COUNT(*)
+                    FROM rss_items i
+                    JOIN releases r ON r.release_id = i.release_id
+                    WHERE i.category IN ({placeholders})""",
+                    tuple(families),
+                )
             ).fetchone()
             total = int(total_row[0]) if total_row else 0
             if total == 0:
                 return [], 0
             rows = await (
                 await db.execute(
-                    """SELECT r.*, i.target_key, i.category AS rss_category,
+                    f"""SELECT r.*, i.target_key, i.category AS rss_category,
                               i.imdb_id, i.tmdb_id, i.tvdb_id, i.season, i.episode,
                               i.discovered_at, i.last_seen_at
                     FROM rss_items i
                     JOIN releases r ON r.release_id = i.release_id
-                    WHERE i.category = ?
+                    WHERE i.category IN ({placeholders})
                     ORDER BY i.discovered_at DESC, r.size DESC, i.release_id ASC
                     LIMIT ? OFFSET ?""",
-                    (category_family, limit, offset),
+                    (*families, limit, offset),
                 )
             ).fetchall()
             feed_items: list[RssFeedItem] = []
