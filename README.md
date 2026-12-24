@@ -8,12 +8,13 @@ An adapter that lets Radarr, Sonarr and (optionally) Lidarr search AirDC++ hubs 
 
 > Keep this bridge on a trusted network and do not expose it directly to the Internet.
 
-**[Guía completa en español](docs/es/README.md)** · **[Upgrade from v1](UPGRADING.md)** · **[Changelog](CHANGELOG.md)**
+**[Guía completa en español](docs/es/README.md)** · **[Virtual RSS guide](docs/RSS.md)** · **[Upgrade from v1](UPGRADING.md)** · **[Changelog](CHANGELOG.md)**
 
 ## What it does
 
 - Movie, episode and season searches through Torznab.
 - Optional album/artist searches for Lidarr (`MUSIC_ENABLED=true`).
+- Optional hub-safe **Virtual Torznab RSS** (`RSS_ENABLED=true`) synced with Radarr/Sonarr/Lidarr Wanted lists (or passive Zero-Config mode) with persistent hourly/daily budgets, backoff and folder caching.
 - Exact title/year and external ID (`tmdb`/`tvdb`/`imdb`) matching with TMDB, TVMaze and Sonarr SkyHook metadata.
 - Arr-friendly Torznab title, season (`T1`/`Temporada 1` → `S01`), quality and language normalisation while keeping the original hub name for AirDC++ downloads.
 - Spanish, English, dual and multi-language hints without guessing when metadata is absent.
@@ -86,6 +87,14 @@ How results are found and named:
 
 If containers share a Docker network, use the service name and internal port instead: `airdcpp-bridge:8000`. `PUBLIC_URL` must still be an address that Radarr/Sonarr can reach when downloading an indexer result.
 
+## Virtual RSS (optional, `RSS_ENABLED=true`)
+
+Disabled by default. When enabled, a slow background worker checks wanted/missing titles from your `*arr` instances (or passively remembers ungrabbed searches when `RSS_ARR_INSTANCES` is empty) and publishes discoveries to the standard Torznab RSS feed so Radarr, Sonarr and Lidarr can grab them automatically during native **RSS Sync**.
+
+- Strictly hub-safe: persistent hourly/daily search budgets (`6/h`, `60/day` by default), random jitter, exponential backoff, interactive search priority, `inCinemas`/grace-period delays (`12 h` by default so primary indexers get first dibs), and persistent season-folder caching.
+- Enable **RSS** on the `AirDC++ Bridge` Torznab indexer in each `*arr` app and inspect live status via `GET /health/rss`.
+- See **[docs/RSS.md](docs/RSS.md)** ([español](docs/es/RSS.md)) for full setup examples, modes, endpoints and tuning options.
+
 ## Configuration
 
 | Variable | Required | Default | Purpose |
@@ -116,13 +125,21 @@ If containers share a Docker network, use the service name and internal port ins
 | `SEASON_INSPECT_CONCURRENCY` | no | `3` | Concurrent file-list inspections per season search (1–16) |
 | `MUSIC_ENABLED` | no | `false` | Enables Lidarr album/artist searches (`t=music`, Audio categories) |
 | `MUSIC_INSPECT_MAX` | no | `5` | Album folders whose file list is inspected to detect the codec (0–50) |
+| `RSS_ENABLED` | no | `false` | Enables Virtual Torznab RSS background worker and RSS feed serving |
+| `RSS_ARR_INSTANCES` | no | empty | Comma-separated `type\|url\|apikey` (or JSON) list of Radarr/Sonarr/Lidarr instances; empty = passive Zero-Config mode |
+| `RSS_SEARCH_INTERVAL` | no | `600` | Base seconds between background RSS checks (60–86400, with jitter) |
+| `RSS_MAX_SEARCHES_PER_HOUR`, `RSS_MAX_SEARCHES_PER_DAY` | no | `6`, `60` | Persistent hourly/daily search budget for Virtual RSS |
+| `RSS_MAX_VARIANTS`, `RSS_SEASON_INSPECT_MAX` | no | `2`, `3` | Variant limit and max partial file-list opens per background check |
+| `RSS_MIN_MISSING_AGE_HOURS` | no | `12.0` | Grace hours after release/air date before RSS searches AirDC++ |
+| `RSS_RETENTION_DAYS`, `RSS_WATCHLIST_TTL_DAYS` | no | `14`, `30` | Feed retention days and passive watchlist TTL days |
+| `RSS_SYNC_INTERVAL`, `RSS_INCLUDE_CUTOFF` | no | `1800`, `false` | `*arr` Wanted sync interval (s) and optional cutoff-unmet monitoring |
 | `LOG_LEVEL` | no | `INFO` | Python logging level |
 | `ALLOW_INSECURE` | no | `false` | Disables bridge authentication; isolated test networks only |
 
 ## Upgrade, troubleshooting and safety
 
 - Existing v1 users must follow **[UPGRADING.md](UPGRADING.md)**. Do not point v2 at the old data directory without taking a backup first.
-- `GET /health/live` checks the bridge process; `GET /health/ready` also checks AirDC++ connectivity.
+- `GET /health/live` checks the bridge process; `GET /health/ready` also checks AirDC++ connectivity; `GET /health/rss` reports Virtual RSS status and budget counters (without exposing URLs or keys).
 - An Arr indexer test with no real query returns a clearly labelled validation item. It is never downloadable content.
 - A search can take several seconds on first use. Repeated requests are normally served from cache.
 - The bridge never deletes downloaded files unless `ALLOW_FILE_DELETE=true` and Arr explicitly requests deletion.

@@ -4,11 +4,12 @@ Puente compatible con Torznab y con el subconjunto de la API de qBittorrent util
 
 > Usa este bridge únicamente dentro de una red de confianza y no lo expongas directamente a Internet.
 
-**[Actualización desde v1](UPGRADING.md)** · **[Registro de cambios](../../CHANGELOG.md)** · **[README internacional](../../README.md)**
+**[Guía RSS Virtual](RSS.md)** · **[Actualización desde v1](UPGRADING.md)** · **[Registro de cambios](../../CHANGELOG.md)** · **[README internacional](../../README.md)**
 
 ## Funciones principales
 
-- Búsquedas Torznab de películas, episodios y temporadas.
+- Búsquedas Torznab de películas, episodios y temporadas (y álbumes para Lidarr con `MUSIC_ENABLED=true`).
+- **RSS Virtual Torznab** opcional (`RSS_ENABLED=true`) sincronizado con los pendientes de Radarr/Sonarr/Lidarr (o en modo pasivo *Zero-Config*) con presupuesto horario/diario persistente, backoff y caché de carpetas.
 - Coincidencia estricta de título, año e IDs externos (`tmdb`/`tvdb`/`imdb`) con metadatos de TMDB, TVMaze y SkyHook (Sonarr).
 - Normalización de títulos Torznab para Radarr/Sonarr (títulos canónicos de series, `T1`/`Temporada 1` → `S01`, calidades e idioma) conservando el nombre original para descargar en AirDC++.
 - Detección de español, inglés, dual y multi sin inventar idiomas ausentes.
@@ -78,6 +79,13 @@ Entre contenedores de la misma red puedes usar `airdcpp-bridge:8000`. Configura 
 
 Si `SAVE_PATH` no coincide con la ruta visible en Arr, crea un Remote Path Mapping. El host debe coincidir exactamente con el cliente de descarga, la ruta remota será `SAVE_PATH` y la local será el montaje equivalente dentro de Arr.
 
+## RSS Virtual (opcional, `RSS_ENABLED=true`)
+
+Desactivado por defecto. Al activarlo, un proceso en segundo plano revisa muy despacio tus títulos pendientes de Radarr/Sonarr/Lidarr (o recuerda automáticamente búsquedas sin descarga en modo pasivo si `RSS_ARR_INSTANCES` está vacío) y publica los hallazgos en el feed Torznab estándar para que `*arr` los capture automáticamente en su **RSS Sync** nativo.
+
+- Seguro para hubs privados: presupuesto persistente (`6/h`, `60/día` por defecto), jitter aleatorio, backoff exponencial, prioridad a búsquedas interactivas, espera de estreno (`12 h` por defecto para priorizar Prowlarr) y caché persistente de carpetas de series.
+- Consulta la guía completa en **[docs/es/RSS.md](RSS.md)** para ver todos los modos, ejemplos de `.env`, variables y endpoints.
+
 ## Variables importantes
 
 - `AIRDCPP_URL`, `AIRDCPP_USER`, `AIRDCPP_PASS`: conexión con AirDC++.
@@ -90,6 +98,7 @@ Si `SAVE_PATH` no coincide con la ruta visible en Arr, crea un Remote Path Mappi
 - `AIRDCPP_WEB_URL`: activa enlaces navegables a carpetas de AirDC++.
 - `COMPLETED_SEEDING`: con `false` (predeterminado) las descargas terminadas se anuncian como `pausedUP` con el ratio alcanzado, y Arr puede **moverlas** y retirarlas; con `true`, como `uploading`, y Arr copia o crea enlaces duros y las deja en AirDC++ (siguen compartidas).
 - `MUSIC_ENABLED`, `MUSIC_INSPECT_MAX`: búsquedas de álbumes para Lidarr (desactivadas por defecto).
+- `RSS_ENABLED`, `RSS_ARR_INSTANCES`, `RSS_*`: RSS Virtual en segundo plano (desactivado por defecto; detalle completo en [docs/es/RSS.md](RSS.md)).
 - `ALLOW_FILE_DELETE`: permite borrar datos solo cuando Arr lo solicita expresamente; predeterminado `false`.
 - `ALLOW_INSECURE`: desactiva la autenticación; úsalo solo para pruebas en redes aisladas.
 
@@ -99,6 +108,7 @@ Todas las variables avanzadas, sus valores predeterminados y los ajustes de cach
 
 - `/health/live`: comprueba el proceso del bridge.
 - `/health/ready`: comprueba también la conexión con AirDC++.
+- `/health/rss`: estado en tiempo real del RSS Virtual y consumo de presupuesto (sin exponer URLs ni claves).
 - La prueba vacía de un indexador devuelve un elemento marcado como validación. No es contenido descargable.
 - Una primera búsqueda puede tardar varios segundos; las repetidas suelen salir de caché.
 - Consulta los logs con `docker compose logs -f --tail=200`.

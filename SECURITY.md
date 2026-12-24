@@ -10,9 +10,9 @@ Security fixes are provided for the latest published v2 beta. The legacy v1 bran
 - Keep `ALLOW_INSECURE=false` and use long, unique values for all bridge and AirDC++ credentials.
 - Restrict host firewall access to the Radarr/Sonarr hosts or Docker networks that need it.
 - Keep `ALLOW_FILE_DELETE=false` unless remote deletion is explicitly required.
-- Treat Torznab URLs as secrets because they may contain the API key.
+- Treat Torznab URLs and `RSS_ARR_INSTANCES` (which holds `*arr` API keys) as secrets.
 
-The health endpoints intentionally require no authentication and disclose only status, version and the number of known hashes.
+The health endpoints (`/health/live`, `/health/ready`, `/health/rss`) intentionally require no authentication and disclose only status, version, instance names/types and counters (never URLs or secrets).
 
 ## Reporting a vulnerability
 

@@ -32,7 +32,7 @@ Configuras `RSS_ARR_INSTANCES` con tus instancias de Radarr, Sonarr y/o Lidarr. 
   - Las películas solo en cines sin fecha digital conocida pasan a prioridad baja y cadencia lenta (4–7 días), y se reactivan automáticamente con cadencia rápida en cuanto `*arr` detecta su estreno digital.
 - **Series inteligentes (temporadas completas vs. en emisión)**:
   - Si una temporada ya terminó de emitirse y faltan ≥ 3 episodios, se agrupa en **1 sola búsqueda de pack de temporada** en vez de buscar capítulo por capítulo.
-  - Si la temporada sigue en emisión (menos de 8 faltantes), se buscan los episodios emitidos uno a uno para pillarlos en cuanto salgan.
+  - Si la temporada sigue en emisión (menos de 8 faltantes, o tiene `nextAiring` / último episodio emitido hace menos de 14 días en una serie `continuing`), se buscan los episodios emitidos uno a uno para pillarlos en cuanto salgan.
   - Las temporadas de especiales (`S00`) nunca se agrupan como pack.
 
 ### 2. Modo pasivo (*Zero-Config*)
@@ -42,7 +42,7 @@ Si activas `RSS_ENABLED=true` pero dejas `RSS_ARR_INSTANCES` vacío (o solo conf
 - Para los tipos de medio sin instancia `*arr` configurada, el bridge **recuerda automáticamente** las búsquedas que lance `*arr` y las reintenta en segundo plano pasado un mínimo de 1 hora.
 - Evita duplicados cuando `*arr` lanza búsqueda por ID seguida al instante de fallback por texto.
 - En cuanto `*arr` inicia la descarga de un resultado (tanto desde el RSS como desde una búsqueda interactiva), elimina la entrada pasiva de la watchlist.
-- Las entradas pasivas caducan automáticamente tras `RSS_WATCHLIST_TTL_DAYS` días (30 por defecto).
+- Las entradas pasivas caducan automáticamente tras `RSS_WATCHLIST_TTL_DAYS` días (30 por defecto) y tienen un tope blando de 500 entradas (descartando las más antiguas si se supera) para evitar crecimiento descontrolado.
 
 > Ambos modos pueden convivir: por ejemplo, puedes sincronizar `radarr` y `sonarr` por API y dejar `lidarr` en modo pasivo.
 
@@ -61,8 +61,9 @@ El RSS Virtual está diseñado para **no parecer nunca un bot ni generar ruido e
 | **Backoff exponencial** | Estrenos recientes (< 7 días, ≤ 4 intentos): cada **4 h** → primer mes (< 30 días, ≤ 8 intentos): cada **18 h** → antiguos (≤ 14 intentos): cada **4 días** → backlog largo: cada **7 días**. Tras un hallazgo nuevo, espera **24 h** para dar margen a `*arr` a descargarlo e importarlo. |
 | **Margen para otros indexadores** | `RSS_MIN_MISSING_AGE_HOURS` (por defecto `12 h`) espera tras el estreno/emisión antes de buscar en AirDC++, dando prioridad a Prowlarr u otros indexadores habituales. |
 | **Caché persistente de carpetas de series** | Guarda en SQLite `(tamaño, archivos, subcarpetas)` de las carpetas de series ya inspeccionadas. Si un peer no ha cambiado esa carpeta, **no vuelve a abrir su lista parcial** (TTL 30 días; 24 h en carpetas reportadas con 0 B). Además limita la inspección en segundo plano a `RSS_SEASON_INSPECT_MAX` carpetas (por defecto `3`). |
-| **Curado y deduplicación del feed** | Máximo **8 resultados** por objetivo en el feed RSS, equilibrando calidades (`2160p`, `1080p` y otras), tipos de fuente (`Remux`, `BluRay`, `WEB-DL`, `mHD`) e idiomas (round-robin para que un idioma o calidad no desplace a otros) y deduplicando copias idénticas compartidas por distintos peers. |
+| **Curado y deduplicación del feed** | Máximo **8 resultados** por objetivo en el feed RSS, equilibrando calidades (`2160p`, `1080p` y otras), tipos de fuente (`Remux`, `BluRay`, `WEB-DL`, `mHD`) e idiomas (round-robin para que un idioma o calidad no desplace a otros) y deduplicando copias idénticas compartidas por distintos peers. Si el peer original de una carpeta cae y otro peer comparte la misma, actualiza el origen silenciosamente sin duplicar el ítem RSS. |
 | **Rotación de variantes sin tráfico extra** | En revisiones alternas (`par`/`impar`), rota al siguiente bloque de variantes (p. ej. `S07E05` en una revisión y `7x05` en la siguiente, o variantes sin año) cubriendo todos los formatos del hub sin gastar consultas extra por revisión. |
+| **Planificador sin inanición** | Los objetivos nunca revisados van primero por fecha de estreno; las revisiones posteriores siguen orden justo por vencimiento (`next_check_at`) para que el backoff priorice estrenos sin dejar nunca colgado el backlog antiguo. |
 
 ---
 

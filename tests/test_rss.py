@@ -1198,3 +1198,48 @@ async def test_rss_dead_peer_source_refresh_continuing_season_and_passive_cap(tm
         assert total_s == 4  # 4 episodios individuales, NO 1 season pack prematuro
         assert await app_s.state.repository.get_watchlist_item("tv:tvdb:505050:s01") is None
         assert await app_s.state.repository.get_watchlist_item("tv:tvdb:505050:s01e04") is not None
+
+
+async def test_rss_control_endpoints_auth_and_disabled_mode(tmp_path):
+    # 1. Con autenticación activa y RSS activado: sin apikey -> 401; con apikey válida -> 200
+    settings_auth = Settings(
+        data_dir=tmp_path / "auth",
+        testing=False,
+        allow_insecure=False,
+        airdcpp_user="u",
+        airdcpp_pass=SecretStr("p"),
+        bridge_api_key=SecretStr("secret-rss-key"),
+        bridge_username="arr",
+        bridge_password=SecretStr("arrpass"),
+        rss_enabled=True,
+    )
+    app_auth = create_app(settings_auth)
+    with TestClient(app_auth) as client:
+        assert client.post("/rss/sync").status_code == 401
+        assert client.post("/rss/sync?apikey=wrong").status_code == 401
+        assert client.post("/rss/check").status_code == 401
+
+        ok_sync = client.post("/rss/sync?apikey=secret-rss-key")
+        assert ok_sync.status_code == 200
+        assert ok_sync.json() == {"enabled": True, "targets": 0, "removed": 0}
+
+        async def no_hub():
+            return False
+
+        app_auth.state.airdcpp.has_connected_hub = no_hub
+        ok_check = client.post("/rss/check?apikey=secret-rss-key")
+        assert ok_check.status_code == 200
+        assert ok_check.json() == {"enabled": True, "checked": None, "new_hits": 0}
+
+        # /health/rss es público y no expone URLs ni claves
+        health = client.get("/health/rss")
+        assert health.status_code == 200
+        assert "secret-rss-key" not in health.text
+        assert health.json()["enabled"] is True
+
+    # 2. Con RSS desactivado: responde enabled=False limpiamente
+    settings_off = Settings(data_dir=tmp_path / "off", testing=True, rss_enabled=False)
+    app_off = create_app(settings_off)
+    with TestClient(app_off) as client_off:
+        assert client_off.post("/rss/sync").json() == {"enabled": False, "targets": 0, "removed": 0}
+        assert client_off.post("/rss/check").json() == {"enabled": False, "checked": None, "new_hits": 0}
