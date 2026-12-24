@@ -135,9 +135,16 @@ class SearchService:
         expected_ids = self._expected_external_ids(imdb_id, tmdb_id or metadata.tmdb_id, tvdb_id)
         variants = search_variants(titles, year if year and media_type == "movie" else None)
         if season is not None and episode is not None:
-            variants = [f"{variant} S{season:02d}E{episode:02d}" for variant in variants] + [
-                f"{variant} {season}x{episode:02d}" for variant in variants
-            ]
+            # Intercalar SxxExx y SxEE para los 2 títulos principales antes del resto de alias,
+            # evitando que episodios en formato español (7x02) queden fuera de search_max_variants.
+            primary = variants[:2]
+            rest = variants[2:]
+            variants = (
+                [f"{variant} S{season:02d}E{episode:02d}" for variant in primary]
+                + [f"{variant} {season}x{episode:02d}" for variant in primary]
+                + [f"{variant} S{season:02d}E{episode:02d}" for variant in rest]
+                + [f"{variant} {season}x{episode:02d}" for variant in rest]
+            )
         variant_limit = self.settings.search_max_variants if max_variants is None else max_variants
         selected_variants = variants[:variant_limit]
         # Compartir caché por las variantes resueltas evita repetir la misma búsqueda

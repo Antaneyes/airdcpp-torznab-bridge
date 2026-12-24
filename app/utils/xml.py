@@ -1,4 +1,5 @@
 import email.utils
+import re
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -9,6 +10,8 @@ from app.utils.text import detect_languages
 TORZNAB_NS = "http://torznab.com/schemas/2015/feed"
 NEWZNAB_NS = "http://www.newznab.com/DTD/2010/feeds/attributes/"
 COMPAT_TRACKER = "udp://tracker.opentrackr.org:1337/announce"
+_AUDIO_LOSSLESS_RE = re.compile(r"\b(?:flac|alac|wav|ape|dsd|lossless)\b", re.I)
+_AUDIO_LOSSY_RE = re.compile(r"\b(?:mp3|aac|ogg|opus|m4a|wma)\b", re.I)
 ET.register_namespace("torznab", TORZNAB_NS)
 ET.register_namespace("newznab", NEWZNAB_NS)
 
@@ -100,7 +103,14 @@ def _append_item(
     low_name = result.name.lower()
     is_uhd = "2160p" in low_name or ("4k" in low_name and "1080p" not in low_name)
     is_hd = not is_uhd and ("1080p" in low_name or "720p" in low_name)
-    if base_cat == "2000":
+    if result.item_type == "validation":
+        if base_cat == "2000":
+            cat_values.extend(("2040", "2045"))
+        elif base_cat == "5000":
+            cat_values.extend(("5040", "5045"))
+        elif base_cat == "3000":
+            cat_values.extend(("3010", "3040"))
+    elif base_cat == "2000":
         if is_uhd:
             cat_values.append("2045")
         elif is_hd:
@@ -110,6 +120,11 @@ def _append_item(
             cat_values.append("5045")
         elif is_hd:
             cat_values.append("5040")
+    elif base_cat == "3000":
+        if _AUDIO_LOSSLESS_RE.search(result.name):
+            cat_values.append("3040")
+        elif _AUDIO_LOSSY_RE.search(result.name):
+            cat_values.append("3010")
     for cat_val in cat_values:
         ET.SubElement(item, f"{{{TORZNAB_NS}}}attr", name="category", value=cat_val)
     if season is not None:

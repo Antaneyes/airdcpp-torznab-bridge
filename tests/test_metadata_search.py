@@ -999,3 +999,123 @@ def test_season_folder_filter_accepts_confirmed_external_id_with_subtitle():
     assert not folder_filter({"name": "Season 2", "path": "/Series/Cazadores de sombras {tvdb-295837}/Season 2/"})
     # Y sí debe rechazar un ID externo en conflicto.
     assert not folder_filter({"name": "Cazadores de sombras {tvdb-999999}", "path": "/Series/Cazadores/"})
+
+
+def test_movie_year_inserted_before_tech_tags_for_radarr():
+    from app.utils.text import format_arr_release_title
+
+    t1 = format_arr_release_title(
+        "Primetime [WEB-DL 1080p x264 EAC3 5.1][Dual][Subs].mkv",
+        item_type="file",
+        media_type="movie",
+        year="2026",
+        languages=["Spanish"],
+        titles=["Primetime"],
+    )
+    assert t1 == "Primetime (2026) [WEB-DL 1080p x264 EAC3 5.1][Dual][Subs] SPANISH.mkv"
+
+    t2 = format_arr_release_title(
+        "El.Padrino.1080p.BluRay.x264.mkv",
+        item_type="file",
+        media_type="movie",
+        year="1972",
+        languages=["Spanish"],
+        titles=["El Padrino"],
+    )
+    assert t2 == "El.Padrino (1972) 1080p.BluRay.x264 SPANISH.mkv"
+
+    # Paréntesis no técnicos del título se preservan delante del año.
+    t3 = format_arr_release_title(
+        "El Padrino (Parte II) [1080p BluRay Dual].mkv",
+        item_type="file",
+        media_type="movie",
+        year="1974",
+        languages=["Spanish"],
+        titles=["El Padrino: Parte II"],
+    )
+    assert t3 == "El Padrino (Parte II) (1974) [1080p BluRay Dual] SPANISH.mkv"
+
+
+def test_has_latin_script_rejects_non_latin_with_digits_and_search_variants_block_order():
+    from app.utils.text import has_latin_script, search_variants
+
+    # Conserva títulos puramente numéricos, pero descarta CJK/cirílico con números.
+    assert has_latin_script("1917") is True
+    assert has_latin_script("300") is True
+    assert has_latin_script("9-1-1") is True
+    assert has_latin_script("ゴジラ-0.0") is False
+    assert has_latin_script("進撃の巨人 2") is False
+    assert has_latin_script("Остров 2026") is False
+
+    godzilla = search_variants(["Godzilla Minus Zero", "ゴジラ-0.0"], "2026")
+    assert godzilla == ["Godzilla Minus Zero 2026", "Godzilla Minus Zero"]
+
+    # Subcadena agnóstica de tildes primero (cubre con+sin tilde en 1 búsqueda), luego inglés y red de seguridad.
+    runner = search_variants(["Entrega al límite", "Runner"], "2026")
+    assert runner[:4] == [
+        "Entrega al mite 2026",
+        "Runner 2026",
+        "Entrega al límite 2026",
+        "Entrega al mite",
+    ]
+
+    # La ñ se conserva intacta para no quemar consultas con 'senor' (0 resultados en ADC).
+    lotr = search_variants(["El señor de los anillos", "The Lord of the Rings"], "2001")
+    assert all("senor" not in v.lower() for v in lotr)
+    assert lotr[:2] == ["El señor de los anillos 2001", "The Lord of the Rings 2001"]
+
+    # Series con tildes: subcadena agnóstica + inglés en los 2 primeros slots, exacto detrás como fallback.
+    himym = search_variants(["Cómo conocí a vuestra madre", "How I Met Your Mother"])
+    assert himym[:3] == [
+        "conoc a vuestra madre",
+        "How I Met Your Mother",
+        "Cómo conocí a vuestra madre",
+    ]
+
+
+async def test_episode_search_interleaves_sxee_for_primary_titles():
+    class Metadata:
+        async def details(self, query, imdb_id, tmdb_id, tvdb_id, media_type):
+            return MediaMetadata(
+                titles=["Bright Minds", "Astrid et Raphaëlle", "Astrid: Murder in Paris"],
+                canonical_title="Astrid: Murder in Paris",
+                year="2020",
+            )
+
+    seen_variants: list[str] = []
+
+    class AirDC:
+        async def search(self, variants, season, extensions, folder_filter=None):
+            seen_variants.extend(variants)
+            if variants == ["Bright Minds 7x02"]:
+                return [
+                    SearchResult(
+                        release_id="c" * 40,
+                        name="Bright.Minds.7x02.1080.mkv",
+                        size=2 * 1024**3,
+                        item_type="file",
+                        tth="TTH7X02",
+                    )
+                ]
+            return []
+
+    class Repository:
+        async def save_releases(self, results):
+            pass
+
+    service = SearchService(
+        cast(Any, AirDC()),
+        cast(Any, Metadata()),
+        cast(Any, Repository()),
+        AsyncTTLCache(60, 1, 10),
+        Settings(testing=True, search_max_variants=4, search_min_accepted_results=5),
+    )
+    results = await service.search(None, "5000", None, None, "370000", 7, 2)
+    assert seen_variants == [
+        "Bright Minds S07E02",
+        "Astrid et Rapha S07E02",
+        "Bright Minds 7x02",
+        "Astrid et Rapha 7x02",
+    ]
+    assert len(results) == 1
+    assert "1080p" in results[0].name

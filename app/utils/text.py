@@ -137,6 +137,64 @@ _MOVIE_YEAR_SPLIT_RE = re.compile(
 )
 
 
+def _strip_diacritics_keep_enie(value: str) -> str:
+    """Elimina tildes para consultas ADC conservando ñ/Ñ (en hubs hispanos 'senor' devuelve 0)."""
+    if not value or value.isascii():
+        return value
+    protected = value.replace("ñ", "\ue000").replace("Ñ", "\ue001")
+    return strip_diacritics(protected).replace("\ue000", "ñ").replace("\ue001", "Ñ")
+
+
+def diacritic_agnostic_pattern(pattern: str) -> str | None:
+    """Genera una consulta ADC por subcadenas que casa con y sin tildes en 1 sola búsqueda.
+
+    En ADC/AirDC++, cada término se busca como subcadena literal sin plegar tildes.
+    Reemplazando cada palabra acentuada por su fragmento sin tilde más largo (>=4 letras,
+    conservando ñ/Ñ), una sola búsqueda recupera a la vez versiones con y sin tilde.
+    Devuelve ``None`` si el patrón no tiene tildes o quedaría demasiado corto/genérico.
+    """
+    words = pattern.split()
+    out_words: list[str] = []
+    changed = False
+    dropped = 0
+    for word in words:
+        word_no_enie = word.replace("ñ", "n").replace("Ñ", "N")
+        if word_no_enie == strip_diacritics(word_no_enie):
+            out_words.append(word)
+            continue
+        changed = True
+        parts: list[str] = []
+        buf: list[str] = []
+        for ch in word:
+            if ch in "ñÑ" or ch == strip_diacritics(ch):
+                buf.append(ch)
+            elif buf:
+                parts.append("".join(buf))
+                buf = []
+        if buf:
+            parts.append("".join(buf))
+        best = max(parts, key=len) if parts else ""
+        if len(best) >= 4:
+            out_words.append(best)
+        else:
+            dropped += 1
+
+    if not changed:
+        return None
+    alpha_words = [w for w in out_words if any(c.isalpha() for c in w)]
+    meaningful = [w for w in alpha_words if len(w) >= 3]
+    strong = [w for w in meaningful if len(w) >= 4]
+    has_year = any(_YEAR_FULL_RE.fullmatch(w) for w in out_words)
+    if not strong:
+        return None
+    if len(meaningful) == 1:
+        # Con una sola palabra útil: exigir >=5 letras y no aceptar si además se omitió
+        # otra palabra del título sin año (evita consultas genéricas de 1 sola palabra).
+        if len(meaningful[0]) < 5 or (dropped > 0 and not has_year):
+            return None
+    return " ".join(out_words)
+
+
 def strip_diacritics(value: str) -> str:
     """Elimina diacríticos sin alterar el resto de la consulta enviada al hub."""
     if not value:
@@ -196,8 +254,10 @@ def title_roots(titles: list[str], year: str | None = None) -> list[str]:
 
 
 def has_latin_script(value: str) -> bool:
-    """Indica si el texto usa escritura latina o dígitos (evita buscar hebreo/CJK/cirílico)."""
-    return bool(_LATIN_LETTER_RE.search(value) or any(ch.isdigit() for ch in value))
+    """Indica si el texto usa escritura latina o solo dígitos/símbolos (descarta CJK/cirílico con números)."""
+    return bool(_LATIN_LETTER_RE.search(value)) or (
+        any(ch.isdigit() for ch in value) and not any(ch.isalpha() for ch in value)
+    )
 
 
 def collapse_punctuation_variants(value: str) -> list[str]:
@@ -230,10 +290,24 @@ def search_variants(titles: list[str], year: str | None = None) -> list[str]:
     full_titles = [clean_search_pattern(title) for title in expanded_titles]
     full_titles = list(dict.fromkeys(title for title in full_titles if title))
     roots = title_roots(expanded_titles, year)
+    def _dedup_semantic(raw_candidates: list[str], seen_norm: set[str]) -> list[str]:
+        out: list[str] = []
+        for candidate in raw_candidates:
+            normalized = normalize_text(candidate)
+            if candidate and normalized not in seen_norm:
+                seen_norm.add(normalized)
+                out.append(candidate)
+        return out
+
+    seen_semantic: set[str] = set()
     if year:
         base = roots + full_titles
-        candidates = [title if year in normalize_text(title).split() else f"{title} {year}" for title in base]
-        candidates.extend(base)
+        with_year = _dedup_semantic(
+            [title if year in normalize_text(title).split() else f"{title} {year}" for title in base],
+            seen_semantic,
+        )
+        without_year = _dedup_semantic(base, seen_semantic)
+        blocks = [with_year, without_year]
     else:
         # Sin año (series), quitamos un año de desambiguación al final ("Shogun 2024" -> "Shogun")
         # y priorizamos títulos completos frente a raíces de una sola palabra.
@@ -245,27 +319,32 @@ def search_variants(titles: list[str], year: str | None = None) -> list[str]:
             tv_titles.append(title)
         multi_roots = [r for r in roots if len(r.split()) >= 2]
         short_roots = [r for r in roots if len(r.split()) < 2]
-        candidates = tv_titles + multi_roots + short_roots
-    semantic_variants: list[str] = []
-    seen_semantic: set[str] = set()
-    for candidate in candidates:
-        normalized = normalize_text(candidate)
-        if candidate and normalized not in seen_semantic:
-            seen_semantic.add(normalized)
-            semantic_variants.append(candidate)
+        semantic_variants = _dedup_semantic(tv_titles + multi_roots + short_roots, seen_semantic)
+        blocks = [semantic_variants[:2], semantic_variants[2:]]
 
-    # ADC compara los términos en cada cliente remoto y algunos clientes no
-    # consideran equivalentes las letras acentuadas. Conservamos la consulta
-    # original y añadimos una transliterada aunque ambas sean semánticamente
-    # iguales para nuestros filtros locales.
+    # ADC busca cada término como subcadena literal sin plegar tildes. Cuando un título
+    # con tilde admite una subcadena segura (>=4 letras, >=5 si es palabra única), esa
+    # sola búsqueda recupera a la vez resultados con y sin tilde en el primer intento;
+    # el título exacto queda detrás como red de seguridad y, si no cabe subcadena
+    # (p. ej. "Amélie", "Río"), se emite el par original + sin tilde (conservando ñ).
     variants: list[str] = []
     seen: set[str] = set()
-    for candidate in semantic_variants:
-        for variant in (candidate, strip_diacritics(candidate)):
-            key = " ".join(variant.casefold().split())
-            if key and key not in seen:
-                seen.add(key)
-                variants.append(variant)
+
+    def _add(candidate: str) -> None:
+        key = " ".join(candidate.casefold().split())
+        if key and key not in seen:
+            seen.add(key)
+            variants.append(candidate)
+
+    for block in blocks:
+        agnostics = [diacritic_agnostic_pattern(candidate) for candidate in block]
+        for candidate, agnostic in zip(block, agnostics, strict=True):
+            _add(agnostic if agnostic is not None else candidate)
+        for candidate, agnostic in zip(block, agnostics, strict=True):
+            if agnostic is not None:
+                _add(candidate)
+            else:
+                _add(_strip_diacritics_keep_enie(candidate))
     return variants
 
 

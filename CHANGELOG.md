@@ -2,6 +2,23 @@
 
 All notable changes are documented here. This project follows semantic versioning.
 
+## [2.2.4] - 2026-12-24
+
+### Added
+
+- **Diacritic-agnostic ADC substring search (`diacritic_agnostic_pattern`):** Because ADC peers match search tokens as literal case-insensitive substrings without accent folding, `search_variants()` now splits accented words (preserving `ñ`/`Ñ`) into their longest unaccented fragment when safe (`>= 4` chars per fragment, `>= 5` chars when it is the sole meaningful word, and never dropping words down to a single yearless word). A single hub query (e.g. `Tibur 1975`, `Misi imposible 2023`, `Entrega al mite 2026`) now returns **both** accented and unaccented releases simultaneously—cutting hub search time in half and allowing `max_variants=2` (e.g. RSS) to cover Spanish accented + Spanish unaccented + English in 2 searches—while keeping the exact accented title behind as a safety fallback and automatically falling back to accented + unaccented pairs for short titles (`Amélie`, `Río`, `La misión`).
+
+## [2.2.3] - 2026-12-24
+
+### Fixed
+
+- **Movie year placement before technical tags (`_insert_movie_year`):** when a movie release lacks a year in its raw hub name (e.g. `Primetime [WEB-DL 1080p ...].mkv`, `El.Padrino.1080p.BluRay.x264.mkv`), `(YYYY)` is now inserted right after the movie title and before `[...]` / technical tags instead of at the end. Prevents Radarr from parsing technical tags into the movie title and blocking automatic import (`importBlocked`).
+- **Episode `SxEE` interleaving:** single-episode searches now interleave `SxxExx` and `SxEE` for the top 2 titles (`[v0 SxxExx, v1 SxxExx, v0 SxEE, v1 SxEE, ...]`) before secondary aliases, preventing Spanish `7x02`-style episodes from being pushed past `SEARCH_MAX_VARIANTS` (e.g. *Bright Minds 7x02*).
+- **Smarter diacritic variant ordering and `ñ` preservation:** `search_variants()` now emits primary semantic titles (e.g. Spanish + English) before their unaccented counterparts in blocks—so accented Spanish titles no longer push the original English title out of top slots while still covering unaccented hub releases—and preserves `ñ`/`Ñ` when stripping accents so searches do not waste hub anti-flood cycles on zero-result `ñ → n` queries (e.g. `El senor de los anillos`).
+- **Non-Latin titles containing digits:** `has_latin_script()` now rejects non-Latin titles that only passed because of digits (e.g. `ゴジラ-0.0`), while preserving numeric titles (`1917`, `300`, `9-1-1`), saving ~30–40 s of wasted hub searches.
+- **Torznab subcategories in XML:** `feed_xml()` now emits matching subcategories alongside base categories (`2040`/`2045` for Movies HD/UHD, `5040`/`5045` for TV HD/UHD, and `3010`/`3040` for Audio MP3/Lossless), matching `caps_xml()` for Radarr/Sonarr/Lidarr category filters.
+- **Clean shutdown of in-flight searches:** `AsyncTTLCache.close()` cancels and awaits active shielded search tasks before closing `httpx.AsyncClient`, and cleanup `DELETE` calls guard `not self.http.is_closed` to prevent `RuntimeError` during container restarts.
+
 ## [2.2.2] - 2026-12-23
 
 ### Changed
