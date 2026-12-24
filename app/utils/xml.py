@@ -87,7 +87,6 @@ def _append_item(
     ET.SubElement(item, "size").text = str(result.size)
     ET.SubElement(item, "enclosure", url=download, length=str(result.size), type="application/x-bittorrent")
     attrs = {
-        "category": result_category(category, season),
         "size": str(result.size),
         "infohash": result.release_id,
         "magneturl": magnet,
@@ -96,6 +95,23 @@ def _append_item(
         "downloadvolumefactor": "0",
         "uploadvolumefactor": "1",
     }
+    base_cat = result_category(category, season)
+    cat_values = [base_cat]
+    low_name = result.name.lower()
+    is_uhd = "2160p" in low_name or ("4k" in low_name and "1080p" not in low_name)
+    is_hd = not is_uhd and ("1080p" in low_name or "720p" in low_name)
+    if base_cat == "2000":
+        if is_uhd:
+            cat_values.append("2045")
+        elif is_hd:
+            cat_values.append("2040")
+    elif base_cat == "5000":
+        if is_uhd:
+            cat_values.append("5045")
+        elif is_hd:
+            cat_values.append("5040")
+    for cat_val in cat_values:
+        ET.SubElement(item, f"{{{TORZNAB_NS}}}attr", name="category", value=cat_val)
     if season is not None:
         attrs["season"] = str(season)
     if episode is not None:

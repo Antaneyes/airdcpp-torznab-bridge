@@ -498,3 +498,49 @@ async def test_ongoing_season_searches_individual_episodes_and_rss_curates_resul
     assert sum("2160p" in r.name for r in curated) == 4
     assert sum("1080p" in r.name for r in curated) == 4
     assert len({r.name for r in curated}) == 8
+
+
+async def test_persistent_budget_and_cross_peer_dedup_and_subcategories(tmp_path):
+    from app.utils.xml import rss_feed_xml
+
+    repo = Repository(tmp_path / "bridge.db")
+    await repo.initialize()
+
+    # Presupuesto persistente en SQLite (sobrevive a reinicios del contenedor)
+    now = int(time.time())
+    await repo.record_rss_search_event(now - 7200)  # hace 2h -> cuenta en día, no en hora
+    await repo.record_rss_search_event(now - 300)  # hace 5m -> cuenta en hora y día
+    repo2 = Repository(tmp_path / "bridge.db")
+    assert await repo2.rss_budget_counts(now) == (1, 2)
+
+    # Deduplicación entre peers distintos compartiendo exactamente el mismo pack (distinto release_id)
+    item = WatchlistItem(
+        target_key="tv:tvdb:81189:s02",
+        source="arr",
+        media_type="tv",
+        category="5000",
+        title="Breaking Bad",
+        tvdb_id="81189",
+        season=2,
+    )
+    r_peer_a = SearchResult(
+        release_id="1" * 40,
+        name="Breaking Bad (2008) S02 2160p WEB-DL SPANISH",
+        size=40 * 1024**3,
+        item_type="bundle",
+    )
+    r_peer_b = SearchResult(
+        release_id="2" * 40,
+        name="Breaking Bad (2008) S02 2160p WEB-DL SPANISH",
+        size=40 * 1024**3 + 5 * 1024**2,  # misma cubeta de 100 MB
+        item_type="bundle",
+    )
+    assert await repo.record_rss_results(item, [r_peer_a], now) == 1
+    assert await repo.record_rss_results(item, [r_peer_b], now + 600) == 0
+
+    # Subcategorías Torznab emitidas junto a la categoría base (5000 + 5045 para 2160p)
+    feed_items, total = await repo.list_rss_items("5000")
+    assert total == 1
+    xml = rss_feed_xml(feed_items, "http://bridge", "KEY", offset=0, total=total)
+    assert 'name="category" value="5000"' in xml
+    assert 'name="category" value="5045"' in xml

@@ -24,7 +24,6 @@ import contextlib
 import logging
 import random
 import time
-from collections import deque
 from datetime import UTC, datetime
 
 import httpx
@@ -152,7 +151,6 @@ class VirtualRssService:
         self.settings = settings
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
-        self._search_timestamps: deque[float] = deque()
         self._last_sync_at: float = 0.0
         self._last_prune_at: float = 0.0
         self._last_synced_count: int | None = None
@@ -199,20 +197,11 @@ class VirtualRssService:
                 await self._task
             self._task = None
 
-    def _prune_budget(self, now_mono: float) -> None:
-        cutoff_day = now_mono - 86400.0
-        while self._search_timestamps and self._search_timestamps[0] < cutoff_day:
-            self._search_timestamps.popleft()
+    async def budget_counts(self, now: int | None = None) -> tuple[int, int]:
+        return await self.repository.rss_budget_counts(now)
 
-    def budget_counts(self, now_mono: float | None = None) -> tuple[int, int]:
-        now_m = time.monotonic() if now_mono is None else now_mono
-        self._prune_budget(now_m)
-        cutoff_hour = now_m - 3600.0
-        last_hour = sum(1 for ts in self._search_timestamps if ts >= cutoff_hour)
-        return last_hour, len(self._search_timestamps)
-
-    def has_budget(self, now_mono: float | None = None) -> bool:
-        last_hour, last_day = self.budget_counts(now_mono)
+    async def has_budget(self, now: int | None = None) -> bool:
+        last_hour, last_day = await self.budget_counts(now)
         return (
             last_hour < self.settings.rss_max_searches_per_hour
             and last_day < self.settings.rss_max_searches_per_day
@@ -362,12 +351,19 @@ class VirtualRssService:
             year = str(movie["year"]) if movie.get("year") else None
             tmdb_id = str(movie["tmdbId"]) if movie.get("tmdbId") else None
             imdb_id = str(movie["imdbId"]).strip() if movie.get("imdbId") else None
-            released_at = (
-                _parse_iso_timestamp(movie.get("digitalRelease"))
-                or _parse_iso_timestamp(movie.get("physicalRelease"))
-                or _parse_iso_timestamp(movie.get("inCinemas"))
-                or _parse_iso_timestamp(movie.get("added"))
-            )
+            dig_ts = _parse_iso_timestamp(movie.get("digitalRelease"))
+            phys_ts = _parse_iso_timestamp(movie.get("physicalRelease"))
+            cin_ts = _parse_iso_timestamp(movie.get("inCinemas"))
+            added_ts = _parse_iso_timestamp(movie.get("added"))
+            past_home = [ts for ts in (dig_ts, phys_ts) if 0 < ts <= now]
+            future_home = [ts for ts in (dig_ts, phys_ts) if ts > now]
+            if past_home:
+                released_at = min(past_home)
+            elif future_home and str(movie.get("status") or "").lower() != "released":
+                # Aún solo en cines con fecha digital/física futura conocida: esperar al estreno digital.
+                continue
+            else:
+                released_at = cin_ts or added_ts
             if released_at > now:
                 continue
             next_check = released_at + grace_seconds if released_at > 0 and grace_seconds > 0 else now
@@ -586,7 +582,7 @@ class VirtualRssService:
 
     async def check_one_due_item(self, *, ignore_budget: bool = False) -> tuple[WatchlistItem | None, int]:
         """Ejecuta 1 búsqueda controlada de fondo para el siguiente objetivo vencido."""
-        if not ignore_budget and not self.has_budget():
+        if not ignore_budget and not await self.has_budget():
             logger.debug("RSS worker: presupuesto horario/diario alcanzado, esperando")
             return None, 0
         if self.airdcpp.is_busy_for_background(_INTERACTIVE_COOLDOWN_SECONDS):
@@ -601,7 +597,7 @@ class VirtualRssService:
         if item is None:
             return None, 0
 
-        self._search_timestamps.append(time.monotonic())
+        await self.repository.record_rss_search_event(now)
         try:
             if item.media_type == "music":
                 results = await self.music_service.search(
@@ -753,7 +749,7 @@ class VirtualRssService:
 
     async def status(self) -> dict[str, object]:
         stats = await self.repository.rss_stats()
-        last_hour, last_day = self.budget_counts()
+        last_hour, last_day = await self.budget_counts()
         instances = [
             {"name": name, "type": kind}
             for name, kind, _, _ in self.settings.parsed_arr_instances()

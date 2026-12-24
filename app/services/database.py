@@ -137,6 +137,11 @@ class Repository:
                     result_json TEXT,
                     updated_at INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS rss_budget_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    searched_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_rss_budget_time ON rss_budget_log(searched_at);
                 """
             )
             columns = {row[1] for row in await (await db.execute("PRAGMA table_info(releases)")).fetchall()}
@@ -624,14 +629,33 @@ class Repository:
         await self.save_releases(results)
         new_count = 0
         async with self._connect() as db:
+            # Cargar firmas (nombre, tamaño_100mb) ya presentes para este target_key para evitar
+            # duplicados fantasma si otro peer comparte la misma carpeta con distinto cid/release_id.
+            existing_rows = await (
+                await db.execute(
+                    """SELECT i.release_id, r.name, r.size
+                    FROM rss_items i
+                    JOIN releases r ON r.release_id = i.release_id
+                    WHERE i.target_key = ?""",
+                    (item.target_key,),
+                )
+            ).fetchall()
+            existing_ids = {str(row[0]) for row in existing_rows}
+            existing_sigs: dict[tuple[str, int], str] = {
+                (str(row[1]).casefold().strip(), int(row[2]) // (100 * 1024 * 1024)): str(row[0])
+                for row in existing_rows
+            }
             for result in results:
-                existing = await (
-                    await db.execute("SELECT 1 FROM rss_items WHERE release_id=?", (result.release_id,))
-                ).fetchone()
-                if existing:
+                sig = (result.name.casefold().strip(), int(result.size) // (100 * 1024 * 1024))
+                if result.release_id in existing_ids:
                     await db.execute(
                         "UPDATE rss_items SET last_seen_at=? WHERE release_id=?",
                         (now, result.release_id),
+                    )
+                elif sig in existing_sigs:
+                    await db.execute(
+                        "UPDATE rss_items SET last_seen_at=? WHERE release_id=?",
+                        (now, existing_sigs[sig]),
                     )
                 else:
                     await db.execute(
@@ -651,6 +675,8 @@ class Repository:
                             now,
                         ),
                     )
+                    existing_ids.add(result.release_id)
+                    existing_sigs[sig] = result.release_id
                     new_count += 1
             await db.commit()
         return new_count
@@ -817,3 +843,24 @@ class Repository:
             cur = await db.execute("DELETE FROM inspected_folder_cache WHERE updated_at < ?", (cutoff,))
             await db.commit()
             return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+
+    async def record_rss_search_event(self, searched_at: int | None = None) -> None:
+        ts = int(time.time()) if searched_at is None else searched_at
+        cutoff = ts - 86400
+        async with self._connect() as db:
+            await db.execute("INSERT INTO rss_budget_log(searched_at) VALUES(?)", (ts,))
+            await db.execute("DELETE FROM rss_budget_log WHERE searched_at < ?", (cutoff,))
+            await db.commit()
+
+    async def rss_budget_counts(self, now: int | None = None) -> tuple[int, int]:
+        ts = int(time.time()) if now is None else now
+        cutoff_hour = ts - 3600
+        cutoff_day = ts - 86400
+        async with self._connect() as db:
+            r_hour = await (
+                await db.execute("SELECT COUNT(*) FROM rss_budget_log WHERE searched_at >= ?", (cutoff_hour,))
+            ).fetchone()
+            r_day = await (
+                await db.execute("SELECT COUNT(*) FROM rss_budget_log WHERE searched_at >= ?", (cutoff_day,))
+            ).fetchone()
+            return (int(r_hour[0]) if r_hour else 0), (int(r_day[0]) if r_day else 0)
