@@ -591,6 +591,14 @@ class Repository:
             ).fetchone()
             return WatchlistItem(**dict(row)) if row else None
 
+    async def get_watchlist_item(self, target_key: str) -> WatchlistItem | None:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            row = await (
+                await db.execute("SELECT * FROM rss_watchlist WHERE target_key=?", (target_key,))
+            ).fetchone()
+            return WatchlistItem(**dict(row)) if row else None
+
     async def update_watchlist_check(
         self,
         target_key: str,

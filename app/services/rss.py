@@ -118,6 +118,11 @@ def compute_next_check(
         if grace_until > now:
             return grace_until
 
+    if item.released_at == 0 and item.source == "arr":
+        # Películas solo en cines o sin fecha digital conocida: cadencia lenta para no gastar búsquedas.
+        base_delay = 4 * 86400 if item.check_count <= 8 else 7 * 86400
+        return now + int(base_delay * jitter)
+
     ref_time = item.released_at if item.released_at > 0 else (item.created_at or now)
     age_seconds = max(0, now - ref_time)
     checks = item.check_count
@@ -355,18 +360,26 @@ class VirtualRssService:
             phys_ts = _parse_iso_timestamp(movie.get("physicalRelease"))
             cin_ts = _parse_iso_timestamp(movie.get("inCinemas"))
             added_ts = _parse_iso_timestamp(movie.get("added"))
+            status_low = str(movie.get("status") or "").lower()
             past_home = [ts for ts in (dig_ts, phys_ts) if 0 < ts <= now]
             future_home = [ts for ts in (dig_ts, phys_ts) if ts > now]
             if past_home:
                 released_at = min(past_home)
-            elif future_home and str(movie.get("status") or "").lower() != "released":
+            elif future_home and status_low != "released":
                 # Aún solo en cines con fecha digital/física futura conocida: esperar al estreno digital.
                 continue
+            elif status_low == "incinemas":
+                # Solo en cines sin fecha digital: prioridad baja (detrás de estrenos digitales y TV emitida)
+                # y cadencia lenta (backoff de backlog) en vez de rebuscar cada 4h.
+                released_at = 0
             else:
                 released_at = cin_ts or added_ts
             if released_at > now:
                 continue
-            next_check = released_at + grace_seconds if released_at > 0 and grace_seconds > 0 else now
+            if status_low == "incinemas" and not past_home:
+                next_check = now + 18 * 3600
+            else:
+                next_check = released_at + grace_seconds if released_at > 0 and grace_seconds > 0 else now
             key = build_target_key("movie", title=title, year=year, imdb_id=imdb_id, tmdb_id=tmdb_id)
             items.append(
                 WatchlistItem(
@@ -580,8 +593,10 @@ class VirtualRssService:
             )
         return items
 
-    async def check_one_due_item(self, *, ignore_budget: bool = False) -> tuple[WatchlistItem | None, int]:
-        """Ejecuta 1 búsqueda controlada de fondo para el siguiente objetivo vencido."""
+    async def check_one_due_item(
+        self, *, ignore_budget: bool = False, target_key: str | None = None
+    ) -> tuple[WatchlistItem | None, int]:
+        """Ejecuta 1 búsqueda controlada de fondo para el siguiente objetivo vencido (o uno concreto)."""
         if not ignore_budget and not await self.has_budget():
             logger.debug("RSS worker: presupuesto horario/diario alcanzado, esperando")
             return None, 0
@@ -593,7 +608,10 @@ class VirtualRssService:
             return None, 0
 
         now = int(time.time())
-        item = await self.repository.next_due_watchlist_item(now)
+        if target_key:
+            item = await self.repository.get_watchlist_item(target_key)
+        else:
+            item = await self.repository.next_due_watchlist_item(now)
         if item is None:
             return None, 0
 

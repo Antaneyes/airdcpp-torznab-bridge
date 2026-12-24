@@ -50,6 +50,28 @@ async def rss_health(request: Request) -> dict[str, object]:
     return await request.app.state.rss_service.status()
 
 
+@router.post("/rss/sync")
+async def rss_sync_now(request: Request) -> dict[str, object]:
+    validate_api_key(request, request.app.state.settings)
+    if not request.app.state.settings.rss_enabled:
+        return {"enabled": False, "targets": 0, "removed": 0}
+    total, removed = await request.app.state.rss_service.sync_arr_wanted()
+    return {"enabled": True, "targets": total, "removed": removed}
+
+
+@router.post("/rss/check")
+async def rss_check_now(request: Request, target_key: str | None = None) -> dict[str, object]:
+    validate_api_key(request, request.app.state.settings)
+    if not request.app.state.settings.rss_enabled:
+        return {"enabled": False, "checked": None, "new_hits": 0}
+    item, new_hits = await request.app.state.rss_service.check_one_due_item(target_key=target_key)
+    return {
+        "enabled": True,
+        "checked": item.target_key if item else None,
+        "new_hits": new_hits,
+    }
+
+
 @router.get("/download/{release_id}")
 @router.get("/download/{release_id}.torrent")
 async def download_redirect(request: Request, release_id: str, name: str = "", apikey: str = "") -> Response:
