@@ -3,12 +3,14 @@ import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 
-from app.models import SearchResult
+from app.models import RssFeedItem, SearchResult
 from app.utils.text import detect_languages
 
 TORZNAB_NS = "http://torznab.com/schemas/2015/feed"
+NEWZNAB_NS = "http://www.newznab.com/DTD/2010/feeds/attributes/"
 COMPAT_TRACKER = "udp://tracker.opentrackr.org:1337/announce"
 ET.register_namespace("torznab", TORZNAB_NS)
+ET.register_namespace("newznab", NEWZNAB_NS)
 
 
 def caps_xml(music_enabled: bool = False) -> str:
@@ -51,6 +53,65 @@ def result_category(category: str | None, season: int | None = None) -> str:
     return "2000"
 
 
+def _append_item(
+    channel: ET.Element,
+    result: SearchResult,
+    base_url: str,
+    api_key: str,
+    category: str,
+    season: int | None,
+    episode: int | None,
+    imdb_id: str | None = None,
+    tmdb_id: str | None = None,
+    tvdb_id: str | None = None,
+    browse_enabled: bool = False,
+) -> None:
+    languages = list(dict.fromkeys(result.languages + detect_languages(result.name)))
+    item = ET.SubElement(channel, "item")
+    ET.SubElement(item, "title").text = result.name
+    guid = ET.SubElement(item, "guid", isPermaLink="false")
+    guid.text = result.release_id
+    encoded_name = urllib.parse.quote(result.name, safe="")
+    tracker = urllib.parse.quote(COMPAT_TRACKER, safe="")
+    magnet = f"magnet:?xt=urn:btih:{result.release_id}&dn={encoded_name}&tr={tracker}"
+    download = f"{base_url}/download/{result.release_id}.torrent?name={encoded_name}"
+    if api_key:
+        download += "&apikey=" + urllib.parse.quote(api_key, safe="")
+    ET.SubElement(item, "link").text = magnet
+    comments = f"{base_url}/browse/{result.release_id}" if browse_enabled else base_url
+    if browse_enabled and api_key:
+        comments += "?apikey=" + urllib.parse.quote(api_key, safe="")
+    ET.SubElement(item, "comments").text = comments
+    published_at = result.published_at or int(time.time())
+    ET.SubElement(item, "pubDate").text = email.utils.formatdate(published_at, usegmt=True)
+    ET.SubElement(item, "size").text = str(result.size)
+    ET.SubElement(item, "enclosure", url=download, length=str(result.size), type="application/x-bittorrent")
+    attrs = {
+        "category": result_category(category, season),
+        "size": str(result.size),
+        "infohash": result.release_id,
+        "magneturl": magnet,
+        "seeders": str(result.availability),
+        "peers": str(result.availability),
+        "downloadvolumefactor": "0",
+        "uploadvolumefactor": "1",
+    }
+    if season is not None:
+        attrs["season"] = str(season)
+    if episode is not None:
+        attrs["episode"] = str(episode)
+    if imdb_id:
+        attrs["imdb"] = imdb_id.removeprefix("tt")
+    if tmdb_id:
+        attrs["tmdbid"] = tmdb_id
+    if tvdb_id:
+        attrs["tvdbid"] = tvdb_id
+    for name, value in attrs.items():
+        ET.SubElement(item, f"{{{TORZNAB_NS}}}attr", name=name, value=value)
+    for language in languages:
+        ET.SubElement(item, f"{{{TORZNAB_NS}}}attr", name="language", value=language)
+
+
 def feed_xml(
     results: list[SearchResult],
     base_url: str,
@@ -69,50 +130,52 @@ def feed_xml(
     ET.SubElement(channel, "description").text = "Resultados de AirDC++"
     ET.SubElement(channel, "link").text = base_url
     for result in results:
-        languages = list(dict.fromkeys(result.languages + detect_languages(result.name)))
-        item = ET.SubElement(channel, "item")
-        ET.SubElement(item, "title").text = result.name
-        guid = ET.SubElement(item, "guid", isPermaLink="false")
-        guid.text = result.release_id
-        encoded_name = urllib.parse.quote(result.name, safe="")
-        tracker = urllib.parse.quote(COMPAT_TRACKER, safe="")
-        magnet = f"magnet:?xt=urn:btih:{result.release_id}&dn={encoded_name}&tr={tracker}"
-        download = f"{base_url}/download/{result.release_id}.torrent?name={encoded_name}"
-        if api_key:
-            download += "&apikey=" + urllib.parse.quote(api_key, safe="")
-        ET.SubElement(item, "link").text = magnet
-        comments = f"{base_url}/browse/{result.release_id}" if browse_enabled else base_url
-        if browse_enabled and api_key:
-            comments += "?apikey=" + urllib.parse.quote(api_key, safe="")
-        ET.SubElement(item, "comments").text = comments
-        published_at = result.published_at or int(time.time())
-        ET.SubElement(item, "pubDate").text = email.utils.formatdate(published_at, usegmt=True)
-        ET.SubElement(item, "size").text = str(result.size)
-        ET.SubElement(item, "enclosure", url=download, length=str(result.size), type="application/x-bittorrent")
-        attrs = {
-            "category": result_category(category, season),
-            "size": str(result.size),
-            "infohash": result.release_id,
-            "magneturl": magnet,
-            "seeders": str(result.availability),
-            "peers": str(result.availability),
-            "downloadvolumefactor": "0",
-            "uploadvolumefactor": "1",
-        }
-        if season is not None:
-            attrs["season"] = str(season)
-        if episode is not None:
-            attrs["episode"] = str(episode)
-        if imdb_id:
-            attrs["imdb"] = imdb_id.removeprefix("tt")
-        if tmdb_id:
-            attrs["tmdbid"] = tmdb_id
-        if tvdb_id:
-            attrs["tvdbid"] = tvdb_id
-        for name, value in attrs.items():
-            ET.SubElement(item, f"{{{TORZNAB_NS}}}attr", name=name, value=value)
-        for language in languages:
-            ET.SubElement(item, f"{{{TORZNAB_NS}}}attr", name="language", value=language)
+        _append_item(
+            channel,
+            result,
+            base_url,
+            api_key,
+            category,
+            season,
+            episode,
+            imdb_id,
+            tmdb_id,
+            tvdb_id,
+            browse_enabled,
+        )
+    return _serialize(rss)
+
+
+def rss_feed_xml(
+    items: list[RssFeedItem],
+    base_url: str,
+    api_key: str,
+    *,
+    offset: int = 0,
+    total: int = 0,
+    browse_enabled: bool = False,
+) -> str:
+    """Serializa el feed RSS Virtual con metadatos individuales por elemento y paginación Torznab."""
+    rss = ET.Element("rss", {"version": "2.0"})
+    channel = ET.SubElement(rss, "channel")
+    ET.SubElement(channel, "title").text = "AirDC++ Bridge"
+    ET.SubElement(channel, "description").text = "Resultados recientes de AirDC++ (RSS Virtual)"
+    ET.SubElement(channel, "link").text = base_url
+    ET.SubElement(channel, f"{{{NEWZNAB_NS}}}response", offset=str(offset), total=str(total))
+    for entry in items:
+        _append_item(
+            channel,
+            entry.result,
+            base_url,
+            api_key,
+            entry.category,
+            entry.season,
+            entry.episode,
+            entry.imdb_id,
+            entry.tmdb_id,
+            entry.tvdb_id,
+            browse_enabled,
+        )
     return _serialize(rss)
 
 

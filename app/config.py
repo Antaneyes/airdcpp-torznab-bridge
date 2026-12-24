@@ -1,3 +1,4 @@
+import json
 from functools import lru_cache
 from pathlib import Path
 
@@ -43,6 +44,18 @@ class Settings(BaseSettings):
     season_inspect_concurrency: int = Field(default=3, ge=1, le=16)
     music_enabled: bool = False
     music_inspect_max: int = Field(default=5, ge=0, le=50)
+    rss_enabled: bool = False
+    rss_arr_instances: SecretStr = SecretStr("")
+    rss_search_interval: int = Field(default=600, ge=60, le=86400)
+    rss_max_searches_per_hour: int = Field(default=6, ge=1, le=60)
+    rss_max_searches_per_day: int = Field(default=60, ge=1, le=500)
+    rss_max_variants: int = Field(default=2, ge=1, le=4)
+    rss_season_inspect_max: int = Field(default=3, ge=0, le=20)
+    rss_min_missing_age_hours: float = Field(default=12.0, ge=0.0, le=720.0)
+    rss_retention_days: int = Field(default=14, ge=1, le=90)
+    rss_watchlist_ttl_days: int = Field(default=30, ge=1, le=180)
+    rss_sync_interval: int = Field(default=1800, ge=120, le=86400)
+    rss_include_cutoff: bool = False
     log_level: str = "INFO"
     testing: bool = False
 
@@ -85,6 +98,50 @@ class Settings(BaseSettings):
     def db_path(self) -> Path:
         return self.data_dir / "bridge.db"
 
+    def parsed_arr_instances(self) -> list[tuple[str, str, str, str]]:
+        """Devuelve lista de (nombre, tipo, url, api_key) para instancias Radarr/Sonarr/Lidarr."""
+        raw = self.rss_arr_instances.get_secret_value().strip()
+        if not raw:
+            return []
+        entries: list[tuple[str, str, str]] = []
+        if raw.startswith("["):
+            parsed = json.loads(raw)
+            if not isinstance(parsed, list):
+                raise ValueError("RSS_ARR_INSTANCES JSON debe ser una lista")
+            for item in parsed:
+                if not isinstance(item, dict):
+                    raise ValueError("Cada entrada de RSS_ARR_INSTANCES debe ser un objeto")
+                name = str(item.get("name") or item.get("type") or "").strip()
+                url = str(item.get("url") or "").strip().rstrip("/")
+                api_key = str(item.get("api_key") or "").strip()
+                entries.append((name, url, api_key))
+        else:
+            for chunk in raw.split(","):
+                part = chunk.strip()
+                if not part:
+                    continue
+                pieces = [p.strip() for p in part.split("|", maxsplit=2)]
+                if len(pieces) != 3:
+                    raise ValueError(
+                        "Formato inválido en RSS_ARR_INSTANCES: usa 'tipo|url|apikey' separados por comas"
+                    )
+                entries.append((pieces[0], pieces[1].rstrip("/"), pieces[2]))
+        result: list[tuple[str, str, str, str]] = []
+        for name, url, api_key in entries:
+            low = name.lower()
+            if low.startswith("radarr"):
+                kind = "radarr"
+            elif low.startswith("sonarr"):
+                kind = "sonarr"
+            elif low.startswith("lidarr"):
+                kind = "lidarr"
+            else:
+                raise ValueError(f"Tipo de instancia *arr no soportado en RSS_ARR_INSTANCES: {name!r}")
+            if not url or not api_key:
+                raise ValueError(f"Instancia *arr {name!r} requiere url y api_key")
+            result.append((name, kind, url, api_key))
+        return result
+
     def validate_runtime(self) -> None:
         if self.testing:
             return
@@ -102,6 +159,8 @@ class Settings(BaseSettings):
                 missing.append("BRIDGE_PASSWORD")
         if missing:
             raise ValueError("Faltan variables obligatorias: " + ", ".join(missing))
+        if self.rss_enabled:
+            self.parsed_arr_instances()
 
 
 @lru_cache

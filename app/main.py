@@ -16,6 +16,7 @@ from app.services.cache import AsyncTTLCache
 from app.services.database import Repository
 from app.services.metadata import MetadataClient
 from app.services.music import MusicSearchService
+from app.services.rss import VirtualRssService
 from app.services.search import SearchService
 
 _QBIT_AUTH_PROBE_PATHS = frozenset(
@@ -40,31 +41,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await repository.initialize()
         timeout = httpx.Timeout(max(configured.search_timeout, configured.download_search_timeout) + 5, connect=5)
         http = httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False)
-        airdcpp = AirDCClient(http, configured)
+        airdcpp = AirDCClient(http, configured, repository)
         metadata = MetadataClient(http, configured.tmdb_api_key.get_secret_value())
         cache = AsyncTTLCache(
             configured.search_cache_ttl, configured.search_negative_cache_ttl, configured.search_cache_size
         )
+        search_service = SearchService(airdcpp, metadata, repository, cache, configured)
+        music_service = MusicSearchService(airdcpp, repository, cache, configured)
+        rss_service = VirtualRssService(http, airdcpp, search_service, music_service, repository, configured)
         application.state.settings = configured
         application.state.repository = repository
         application.state.sessions = SessionStore()
         application.state.airdcpp = airdcpp
         application.state.search_cache = cache
-        application.state.search_service = SearchService(airdcpp, metadata, repository, cache, configured)
-        application.state.music_service = MusicSearchService(airdcpp, repository, cache, configured)
+        application.state.search_service = search_service
+        application.state.music_service = music_service
+        application.state.rss_service = rss_service
         logger.info(
-            "AirDC++ Bridge v%s iniciado | airdcpp=%s save_path=%s categorias=%s musica=%s tmdb=%s log_level=%s",
+            "AirDC++ Bridge v%s iniciado | airdcpp=%s save_path=%s categorias=%s musica=%s rss=%s tmdb=%s log_level=%s",
             __version__,
             configured.airdcpp_url,
             configured.save_path,
             configured.download_categories,
             "on" if configured.music_enabled else "off",
+            "on" if configured.rss_enabled else "off",
             "on" if configured.tmdb_api_key.get_secret_value() else "off",
             configured.log_level.upper(),
         )
+        rss_service.start()
         try:
             yield
         finally:
+            await rss_service.stop()
             await http.aclose()
             logger.info("AirDC++ Bridge detenido")
 

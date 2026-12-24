@@ -151,12 +151,21 @@ class MusicSearchService:
                     variants.append(variant)
         return variants
 
-    async def search(self, query: str | None, artist: str | None, album: str | None) -> list[SearchResult]:
+    async def search(
+        self,
+        query: str | None,
+        artist: str | None,
+        album: str | None,
+        *,
+        max_variants: int | None = None,
+        background: bool = False,
+    ) -> list[SearchResult]:
         started = time.monotonic()
         artist = (artist or "").strip() or None
         album = (album or "").strip() or None
         query = (query or "").strip() or None
-        selected = self.variants(query, artist, album)[: self.settings.search_max_variants]
+        variant_limit = self.settings.search_max_variants if max_variants is None else max_variants
+        selected = self.variants(query, artist, album)[:variant_limit]
         if not selected:
             return []
         key = "music|" + "|".join(normalize_text(value or "") for value in (artist, album, query))
@@ -169,7 +178,11 @@ class MusicSearchService:
             accepted: dict[tuple[str, str], tuple[int, dict]] = {}
             for position, variant in enumerate(selected, start=1):
                 variants_tried = position
-                raw = await self.airdcpp.search_directories(variant)
+                raw = (
+                    await self.airdcpp.search_directories(variant, background=True)
+                    if background
+                    else await self.airdcpp.search_directories(variant)
+                )
                 scored = self.filter_and_score(raw, query, artist, album)
                 for score, item in scored:
                     location = self._location(item)

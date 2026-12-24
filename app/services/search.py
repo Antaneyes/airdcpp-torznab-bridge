@@ -113,6 +113,10 @@ class SearchService:
         tvdb_id: str | None,
         season: int | None,
         episode: int | None,
+        *,
+        max_variants: int | None = None,
+        background: bool = False,
+        season_inspect_max: int | None = None,
     ) -> list[SearchResult]:
         started = time.monotonic()
         category_family = (category or "").split(",", maxsplit=1)[0][:1]
@@ -134,7 +138,8 @@ class SearchService:
             variants = [f"{variant} S{season:02d}E{episode:02d}" for variant in variants] + [
                 f"{variant} {season}x{episode:02d}" for variant in variants
             ]
-        selected_variants = variants[: self.settings.search_max_variants]
+        variant_limit = self.settings.search_max_variants if max_variants is None else max_variants
+        selected_variants = variants[:variant_limit]
         # Compartir caché por las variantes resueltas evita repetir la misma búsqueda
         # cuando Sonarr/Radarr reintenta con q="..." justo tras buscar por tvdbid/imdbid.
         key = "|".join(
@@ -161,7 +166,16 @@ class SearchService:
             collected: dict[str, tuple[int, str, SearchResult]] = {}
             for position, variant in enumerate(selected_variants, start=1):
                 variants_tried = position
-                if folder_filter is not None:
+                if background or season_inspect_max is not None:
+                    raw = await self.airdcpp.search(
+                        [variant],
+                        season if episode is None else None,
+                        VIDEO_EXTENSIONS,
+                        folder_filter=folder_filter,
+                        background=background,
+                        season_inspect_max=season_inspect_max,
+                    )
+                elif folder_filter is not None:
                     raw = await self.airdcpp.search(
                         [variant],
                         season if episode is None else None,

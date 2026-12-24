@@ -5,10 +5,11 @@ from fastapi import APIRouter, Request, Response
 from app.core.security import is_valid_api_key
 from app.models import SearchResult
 from app.services.airdcpp import AirDCError
-from app.utils.xml import caps_xml, error_xml, feed_xml, result_category
+from app.utils.xml import caps_xml, error_xml, feed_xml, result_category, rss_feed_xml
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+_VALIDATION_PUB_DATE = 1704067200  # 2024-01-01T00:00:00Z fijo para no alterar RSS Sync
 
 
 def _parse_optional_non_negative_int(value: str | None) -> tuple[int | None, bool]:
@@ -63,13 +64,29 @@ async def torznab(
     # t=search con categoría de audio (p. ej. Lidarr sin "music-search" en caps) también es música.
     is_music = settings.music_enabled and (music_request or result_category(effective_cat) == "3000")
     if not any((q, imdbid, tmdbid, tvdbid, artist if is_music else None, album if is_music else None)):
+        base_url = settings.public_url or str(request.base_url).rstrip("/")
+        start = parsed_offset or 0
+        page_limit = min(parsed_limit, 1000) if parsed_limit is not None else 100
+        if settings.rss_enabled:
+            cat_family = result_category(effective_cat, parsed_season)
+            rss_items, total = await request.app.state.repository.list_rss_items(cat_family, start, page_limit)
+            if rss_items or start > 0:
+                xml = rss_feed_xml(
+                    rss_items,
+                    base_url,
+                    apikey,
+                    offset=start,
+                    total=total,
+                    browse_enabled=bool(settings.airdcpp_web_url),
+                )
+                return Response(xml, media_type="application/xml")
         validation = SearchResult(
             release_id="0" * 40,
             name="[AirDC++ Bridge] Resultado de validación (no descargar)",
             size=1,
             item_type="validation",
+            published_at=_VALIDATION_PUB_DATE,
         )
-        base_url = settings.public_url or str(request.base_url).rstrip("/")
         xml = feed_xml([validation], base_url, apikey, effective_cat, parsed_season, parsed_ep)
         return Response(xml, media_type="application/xml")
     try:
@@ -80,6 +97,24 @@ async def torznab(
         else:
             results = await request.app.state.search_service.search(
                 q, effective_cat, imdbid, tmdbid, tvdbid, parsed_season, parsed_ep
+            )
+        if settings.rss_enabled and hasattr(request.app.state, "rss_service"):
+            media_type = (
+                "music"
+                if is_music
+                else ("tv" if parsed_season is not None or result_category(effective_cat) == "5000" else "movie")
+            )
+            await request.app.state.rss_service.record_passive_search(
+                media_type=media_type,
+                category=result_category(effective_cat, parsed_season),
+                query=q,
+                imdb_id=imdbid,
+                tmdb_id=tmdbid,
+                tvdb_id=tvdbid,
+                season=parsed_season,
+                episode=parsed_ep,
+                artist=artist if is_music else None,
+                album=album if is_music else None,
             )
         start = parsed_offset or 0
         if parsed_limit is not None:

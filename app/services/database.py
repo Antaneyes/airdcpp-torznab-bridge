@@ -7,10 +7,11 @@ from pathlib import Path
 
 import aiosqlite
 
-from app.models import DownloadRecord, DownloadState, SearchResult
+from app.models import DownloadRecord, DownloadState, RssFeedItem, SearchResult, WatchlistItem
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 DEFAULT_RELEASE_RETENTION_SECONDS = 7 * 86400
+DEFAULT_FOLDER_CACHE_TTL_SECONDS = 7 * 86400
 PRUNE_INTERVAL_SECONDS = 86400
 
 
@@ -88,6 +89,54 @@ class Repository:
                 );
                 CREATE INDEX IF NOT EXISTS idx_downloads_bundle ON downloads(bundle_id);
                 CREATE INDEX IF NOT EXISTS idx_downloads_category ON downloads(category);
+                CREATE TABLE IF NOT EXISTS rss_watchlist (
+                    target_key TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    media_type TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    year TEXT,
+                    imdb_id TEXT,
+                    tmdb_id TEXT,
+                    tvdb_id TEXT,
+                    season INTEGER,
+                    episode INTEGER,
+                    artist TEXT,
+                    album TEXT,
+                    released_at INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    last_seen_at INTEGER NOT NULL,
+                    last_checked_at INTEGER NOT NULL DEFAULT 0,
+                    next_check_at INTEGER NOT NULL DEFAULT 0,
+                    check_count INTEGER NOT NULL DEFAULT 0,
+                    last_found_count INTEGER NOT NULL DEFAULT 0,
+                    last_hit_at INTEGER NOT NULL DEFAULT 0,
+                    expires_at INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_rss_watchlist_next ON rss_watchlist(next_check_at);
+                CREATE TABLE IF NOT EXISTS rss_items (
+                    release_id TEXT PRIMARY KEY,
+                    target_key TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    imdb_id TEXT,
+                    tmdb_id TEXT,
+                    tvdb_id TEXT,
+                    season INTEGER,
+                    episode INTEGER,
+                    discovered_at INTEGER NOT NULL,
+                    last_seen_at INTEGER NOT NULL,
+                    FOREIGN KEY(release_id) REFERENCES releases(release_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_rss_items_cat_disc ON rss_items(category, discovered_at DESC);
+                CREATE TABLE IF NOT EXISTS inspected_folder_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    folder_size INTEGER NOT NULL,
+                    folder_files INTEGER NOT NULL,
+                    folder_dirs INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    result_json TEXT,
+                    updated_at INTEGER NOT NULL
+                );
                 """
             )
             columns = {row[1] for row in await (await db.execute("PRAGMA table_info(releases)")).fetchall()}
@@ -275,7 +324,8 @@ class Repository:
             cursor = await db.execute(
                 """DELETE FROM releases
                 WHERE created_at < ?
-                  AND release_id NOT IN (SELECT release_id FROM downloads)""",
+                  AND release_id NOT IN (SELECT release_id FROM downloads)
+                  AND release_id NOT IN (SELECT release_id FROM rss_items)""",
                 (cutoff,),
             )
             await db.commit()
@@ -374,3 +424,396 @@ class Repository:
         async with self._connect() as db:
             await db.execute("UPDATE downloads SET category=? WHERE download_id=?", (category, download_id))
             await db.commit()
+
+    # --- Virtual RSS Watchlist & Feed ---
+
+    async def sync_arr_watchlist(
+        self, items: list[WatchlistItem], synced_media_types: set[str], now: int
+    ) -> tuple[int, int]:
+        """Sincroniza los objetivos de *arr: inserta/actualiza activos y retira los ya descargados."""
+        active_keys = {item.target_key for item in items}
+        added = 0
+        removed = 0
+        async with self._connect() as db:
+            if synced_media_types:
+                placeholders = ",".join("?" for _ in synced_media_types)
+                existing_rows = await (
+                    await db.execute(
+                        f"SELECT target_key FROM rss_watchlist WHERE source='arr' AND media_type IN ({placeholders})",
+                        tuple(synced_media_types),
+                    )
+                ).fetchall()
+                existing_keys = {str(r[0]) for r in existing_rows}
+                stale_keys = existing_keys - active_keys
+                if stale_keys:
+                    stale_placeholders = ",".join("?" for _ in stale_keys)
+                    cur = await db.execute(
+                        f"DELETE FROM rss_watchlist WHERE source='arr' AND target_key IN ({stale_placeholders})",
+                        tuple(stale_keys),
+                    )
+                    removed = cur.rowcount or 0
+                # Si tenemos sync real de *arr para este media_type, limpiar duplicados pasivos ya resueltos.
+                if active_keys:
+                    act_ph = ",".join("?" for _ in active_keys)
+                    await db.execute(
+                        f"DELETE FROM rss_watchlist WHERE source='passive' AND target_key IN ({act_ph})",
+                        tuple(active_keys),
+                    )
+            for item in items:
+                cur = await db.execute(
+                    """INSERT INTO rss_watchlist
+                    (target_key,source,media_type,category,title,year,imdb_id,tmdb_id,tvdb_id,
+                     season,episode,artist,album,released_at,created_at,last_seen_at,
+                     last_checked_at,next_check_at,check_count,last_found_count,last_hit_at,expires_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(target_key) DO UPDATE SET
+                        source='arr',
+                        title=excluded.title,
+                        year=COALESCE(excluded.year, rss_watchlist.year),
+                        imdb_id=COALESCE(excluded.imdb_id, rss_watchlist.imdb_id),
+                        tmdb_id=COALESCE(excluded.tmdb_id, rss_watchlist.tmdb_id),
+                        tvdb_id=COALESCE(excluded.tvdb_id, rss_watchlist.tvdb_id),
+                        season=excluded.season,
+                        episode=excluded.episode,
+                        artist=excluded.artist,
+                        album=excluded.album,
+                        released_at=CASE
+                            WHEN excluded.released_at > 0 THEN excluded.released_at
+                            ELSE rss_watchlist.released_at
+                        END,
+                        last_seen_at=excluded.last_seen_at,
+                        expires_at=0""",
+                    (
+                        item.target_key,
+                        "arr",
+                        item.media_type,
+                        item.category,
+                        item.title,
+                        item.year,
+                        item.imdb_id,
+                        item.tmdb_id,
+                        item.tvdb_id,
+                        item.season,
+                        item.episode,
+                        item.artist,
+                        item.album,
+                        item.released_at,
+                        item.created_at or now,
+                        now,
+                        item.last_checked_at,
+                        item.next_check_at,
+                        item.check_count,
+                        item.last_found_count,
+                        item.last_hit_at,
+                        0,
+                    ),
+                )
+                if cur.rowcount:
+                    added += 1
+            await db.commit()
+        return added, removed
+
+    async def upsert_passive_watchlist(self, item: WatchlistItem, now: int) -> None:
+        async with self._connect() as db:
+            await db.execute(
+                """INSERT INTO rss_watchlist
+                (target_key,source,media_type,category,title,year,imdb_id,tmdb_id,tvdb_id,
+                 season,episode,artist,album,released_at,created_at,last_seen_at,
+                 last_checked_at,next_check_at,check_count,last_found_count,last_hit_at,expires_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(target_key) DO UPDATE SET
+                    last_seen_at=excluded.last_seen_at,
+                    expires_at=CASE
+                        WHEN rss_watchlist.source='passive' THEN excluded.expires_at
+                        ELSE rss_watchlist.expires_at
+                    END""",
+                (
+                    item.target_key,
+                    "passive",
+                    item.media_type,
+                    item.category,
+                    item.title,
+                    item.year,
+                    item.imdb_id,
+                    item.tmdb_id,
+                    item.tvdb_id,
+                    item.season,
+                    item.episode,
+                    item.artist,
+                    item.album,
+                    item.released_at,
+                    item.created_at or now,
+                    now,
+                    item.last_checked_at,
+                    item.next_check_at,
+                    item.check_count,
+                    item.last_found_count,
+                    item.last_hit_at,
+                    item.expires_at,
+                ),
+            )
+            await db.commit()
+
+    async def remove_passive_by_release(self, release_id: str) -> None:
+        """Cuando *arr descarga un release, elimina su entrada pasiva de la watchlist."""
+        async with self._connect() as db:
+            row = await (
+                await db.execute("SELECT target_key FROM rss_items WHERE release_id=?", (release_id,))
+            ).fetchone()
+            if row:
+                await db.execute("DELETE FROM rss_watchlist WHERE target_key=? AND source='passive'", (row[0],))
+                await db.commit()
+
+    async def next_due_watchlist_item(self, now: int) -> WatchlistItem | None:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute(
+                "DELETE FROM rss_watchlist WHERE source='passive' AND expires_at > 0 AND expires_at < ?",
+                (now,),
+            )
+            await db.commit()
+            row = await (
+                await db.execute(
+                    """SELECT * FROM rss_watchlist
+                    WHERE next_check_at <= ?
+                    ORDER BY
+                        CASE WHEN check_count = 0 THEN 0 ELSE 1 END,
+                        released_at DESC,
+                        next_check_at ASC
+                    LIMIT 1""",
+                    (now,),
+                )
+            ).fetchone()
+            return WatchlistItem(**dict(row)) if row else None
+
+    async def update_watchlist_check(
+        self,
+        target_key: str,
+        checked_at: int,
+        next_check_at: int,
+        check_count: int,
+        found_count: int,
+        had_new_hit: bool,
+    ) -> None:
+        async with self._connect() as db:
+            if had_new_hit:
+                await db.execute(
+                    """UPDATE rss_watchlist
+                    SET last_checked_at=?, next_check_at=?, check_count=?, last_found_count=?, last_hit_at=?
+                    WHERE target_key=?""",
+                    (checked_at, next_check_at, check_count, found_count, checked_at, target_key),
+                )
+            else:
+                await db.execute(
+                    """UPDATE rss_watchlist
+                    SET last_checked_at=?, next_check_at=?, check_count=?, last_found_count=?
+                    WHERE target_key=?""",
+                    (checked_at, next_check_at, check_count, found_count, target_key),
+                )
+            await db.commit()
+
+    async def record_rss_results(
+        self,
+        item: WatchlistItem,
+        results: list[SearchResult],
+        now: int,
+    ) -> int:
+        """Inserta resultados en rss_items manteniendo discovered_at inmutable para guids ya vistos."""
+        if not results:
+            return 0
+        await self.save_releases(results)
+        new_count = 0
+        async with self._connect() as db:
+            for result in results:
+                existing = await (
+                    await db.execute("SELECT 1 FROM rss_items WHERE release_id=?", (result.release_id,))
+                ).fetchone()
+                if existing:
+                    await db.execute(
+                        "UPDATE rss_items SET last_seen_at=? WHERE release_id=?",
+                        (now, result.release_id),
+                    )
+                else:
+                    await db.execute(
+                        """INSERT INTO rss_items
+                        (release_id,target_key,category,imdb_id,tmdb_id,tvdb_id,season,episode,discovered_at,last_seen_at)
+                        VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            result.release_id,
+                            item.target_key,
+                            item.category,
+                            item.imdb_id,
+                            item.tmdb_id,
+                            item.tvdb_id,
+                            item.season,
+                            item.episode,
+                            now,
+                            now,
+                        ),
+                    )
+                    new_count += 1
+            await db.commit()
+        return new_count
+
+    async def list_rss_items(
+        self, category_family: str, offset: int = 0, limit: int = 100
+    ) -> tuple[list[RssFeedItem], int]:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            total_row = await (
+                await db.execute("SELECT COUNT(*) FROM rss_items WHERE category=?", (category_family,))
+            ).fetchone()
+            total = int(total_row[0]) if total_row else 0
+            if total == 0:
+                return [], 0
+            rows = await (
+                await db.execute(
+                    """SELECT r.*, i.target_key, i.category AS rss_category,
+                              i.imdb_id, i.tmdb_id, i.tvdb_id, i.season, i.episode,
+                              i.discovered_at, i.last_seen_at
+                    FROM rss_items i
+                    JOIN releases r ON r.release_id = i.release_id
+                    WHERE i.category = ?
+                    ORDER BY i.discovered_at DESC, r.size DESC
+                    LIMIT ? OFFSET ?""",
+                    (category_family, limit, offset),
+                )
+            ).fetchall()
+            feed_items: list[RssFeedItem] = []
+            for row in rows:
+                res_data = {
+                    k: row[k]
+                    for k in (
+                        "release_id",
+                        "name",
+                        "size",
+                        "tth",
+                        "item_type",
+                        "source_id",
+                        "query",
+                        "source_name",
+                        "source_path",
+                        "source_cid",
+                        "source_hub_url",
+                        "download_via_filelist",
+                    )
+                }
+                # En RSS, pubDate debe ser discovered_at (cuando apareció en el feed) para que
+                # *arr no descarte archivos antiguos recién compartidos en el hub.
+                res_data["published_at"] = int(row["discovered_at"])
+                res_data["availability"] = row["availability"]
+                res_data["languages"] = json.loads(row["languages"])
+                res_data["selected_files"] = json.loads(row["selected_files"])
+                feed_items.append(
+                    RssFeedItem(
+                        result=SearchResult(**res_data),
+                        target_key=row["target_key"],
+                        category=row["rss_category"],
+                        imdb_id=row["imdb_id"],
+                        tmdb_id=row["tmdb_id"],
+                        tvdb_id=row["tvdb_id"],
+                        season=row["season"],
+                        episode=row["episode"],
+                        discovered_at=int(row["discovered_at"]),
+                        last_seen_at=int(row["last_seen_at"]),
+                    )
+                )
+            return feed_items, total
+
+    async def prune_old_rss_items(self, retention_days: int) -> int:
+        cutoff = int(time.time()) - retention_days * 86400
+        async with self._connect() as db:
+            cur = await db.execute("DELETE FROM rss_items WHERE last_seen_at < ?", (cutoff,))
+            await db.commit()
+            return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+
+    async def rss_stats(self) -> dict[str, int]:
+        async with self._connect() as db:
+            wl = await (await db.execute("SELECT COUNT(*) FROM rss_watchlist")).fetchone()
+            items = await (await db.execute("SELECT COUNT(*) FROM rss_items")).fetchone()
+            fcache = await (await db.execute("SELECT COUNT(*) FROM inspected_folder_cache")).fetchone()
+            return {
+                "watchlist": int(wl[0]) if wl else 0,
+                "rss_items": int(items[0]) if items else 0,
+                "folder_cache": int(fcache[0]) if fcache else 0,
+            }
+
+    # --- Persistent Season Folder Inspection Cache (prevents repeated partial filelists) ---
+
+    async def get_cached_folder_inspection(
+        self,
+        cid: str,
+        folder_path: str,
+        season: int,
+        folder_size: int,
+        folder_files: int,
+        folder_dirs: int,
+        max_age_seconds: int = DEFAULT_FOLDER_CACHE_TTL_SECONDS,
+    ) -> tuple[bool, str, dict | None]:
+        """Devuelve (hit, status, result_dict) si la carpeta no ha cambiado desde la última inspección."""
+        cache_key = f"{cid}|{folder_path}|{season}"
+        # Para peers sin metadatos recursivos (0/0/0), revalidar tras 24h máximo.
+        is_unknown_meta = folder_size == 0 and folder_files == 0 and folder_dirs == 0
+        effective_ttl = min(max_age_seconds, 86400) if is_unknown_meta else max_age_seconds
+        cutoff = int(time.time()) - effective_ttl
+        async with self._connect() as db:
+            row = await (
+                await db.execute(
+                    """SELECT folder_size, folder_files, folder_dirs, status, result_json, updated_at
+                    FROM inspected_folder_cache WHERE cache_key=?""",
+                    (cache_key,),
+                )
+            ).fetchone()
+            if not row:
+                return False, "", None
+            if int(row[5]) < cutoff:
+                return False, "", None
+            if int(row[0]) != folder_size or int(row[1]) != folder_files or int(row[2]) != folder_dirs:
+                return False, "", None
+            status = str(row[3])
+            result_dict = json.loads(row[4]) if row[4] else None
+            return True, status, result_dict
+
+    async def save_cached_folder_inspection(
+        self,
+        cid: str,
+        folder_path: str,
+        season: int,
+        folder_size: int,
+        folder_files: int,
+        folder_dirs: int,
+        status: str,
+        result_dict: dict | None,
+    ) -> None:
+        cache_key = f"{cid}|{folder_path}|{season}"
+        now = int(time.time())
+        async with self._connect() as db:
+            await db.execute(
+                """INSERT INTO inspected_folder_cache
+                (cache_key,folder_size,folder_files,folder_dirs,status,result_json,updated_at)
+                VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    folder_size=excluded.folder_size,
+                    folder_files=excluded.folder_files,
+                    folder_dirs=excluded.folder_dirs,
+                    status=excluded.status,
+                    result_json=excluded.result_json,
+                    updated_at=excluded.updated_at""",
+                (
+                    cache_key,
+                    folder_size,
+                    folder_files,
+                    folder_dirs,
+                    status,
+                    json.dumps(result_dict) if result_dict is not None else None,
+                    now,
+                ),
+            )
+            await db.commit()
+
+    async def prune_folder_cache(self, max_age_seconds: int = DEFAULT_FOLDER_CACHE_TTL_SECONDS) -> int:
+        cutoff = int(time.time()) - max_age_seconds
+        async with self._connect() as db:
+            cur = await db.execute("DELETE FROM inspected_folder_cache WHERE updated_at < ?", (cutoff,))
+            await db.commit()
+            return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0

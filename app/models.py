@@ -46,3 +46,41 @@ class DownloadRecord(BaseModel):
     eta: int = 8640000
     added_on: int
     completed_on: int = 0
+
+
+class WatchlistItem(BaseModel):
+    target_key: str
+    source: str = "arr"  # "arr" | "passive"
+    media_type: str  # "movie" | "tv" | "music"
+    category: str  # "2000" | "5000" | "3000"
+    title: str
+    year: str | None = None
+    imdb_id: str | None = None
+    tmdb_id: str | None = None
+    tvdb_id: str | None = None
+    season: int | None = None
+    episode: int | None = None
+    artist: str | None = None
+    album: str | None = None
+    released_at: int = 0
+    created_at: int = 0
+    last_seen_at: int = 0
+    last_checked_at: int = 0
+    next_check_at: int = 0
+    check_count: int = 0
+    last_found_count: int = 0
+    last_hit_at: int = 0
+    expires_at: int = 0
+
+
+class RssFeedItem(BaseModel):
+    result: SearchResult
+    target_key: str
+    category: str
+    imdb_id: str | None = None
+    tmdb_id: str | None = None
+    tvdb_id: str | None = None
+    season: int | None = None
+    episode: int | None = None
+    discovered_at: int
+    last_seen_at: int

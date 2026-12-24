@@ -45,6 +45,11 @@ async def ready(request: Request) -> Response:
     )
 
 
+@router.get("/health/rss")
+async def rss_health(request: Request) -> dict[str, object]:
+    return await request.app.state.rss_service.status()
+
+
 @router.get("/download/{release_id}")
 @router.get("/download/{release_id}.torrent")
 async def download_redirect(request: Request, release_id: str, name: str = "", apikey: str = "") -> Response:

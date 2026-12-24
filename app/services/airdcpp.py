@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import base64
 import hashlib
@@ -8,6 +10,7 @@ import urllib.parse
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import httpx
 
@@ -22,6 +25,9 @@ from app.utils.text import (
     normalize_text,
     season_pattern,
 )
+
+if TYPE_CHECKING:
+    from app.services.database import Repository
 
 logger = logging.getLogger(__name__)
 _VIDEO_EXTENSIONS = (".mkv", ".avi", ".mp4", ".m4v", ".mov", ".wmv", ".mpg", ".mpeg", ".ts", ".webm")
@@ -109,9 +115,10 @@ class _FilelistLockEntry:
 
 
 class AirDCClient:
-    def __init__(self, http: httpx.AsyncClient, settings: Settings):
+    def __init__(self, http: httpx.AsyncClient, settings: Settings, repository: Repository | None = None):
         self.http = http
         self.settings = settings
+        self.repository = repository
         token = base64.b64encode(
             f"{settings.airdcpp_user}:{settings.airdcpp_pass.get_secret_value()}".encode()
         ).decode()
@@ -119,6 +126,32 @@ class AirDCClient:
         self.search_semaphore = asyncio.Semaphore(settings.airdcpp_max_active_searches)
         self._filelist_locks_guard = asyncio.Lock()
         self._filelist_locks: dict[str, _FilelistLockEntry] = {}
+        self._active_interactive = 0
+        self._last_interactive_at = 0.0
+
+    def is_busy_for_background(self, cooldown: float = 45.0) -> bool:
+        """True si hay una búsqueda interactiva activa o reciente, o el semáforo está ocupado."""
+        if self._active_interactive > 0 or self.search_semaphore.locked():
+            return True
+        return self._last_interactive_at > 0 and (time.monotonic() - self._last_interactive_at) < cooldown
+
+    async def has_connected_hub(self) -> bool:
+        try:
+            response = await self.http.get(f"{self.settings.airdcpp_url}/api/v1/hubs", headers=self.headers)
+            if response.status_code != 200:
+                return False
+            hubs = response.json()
+            if not isinstance(hubs, list) or not hubs:
+                return False
+            for hub in hubs:
+                if not isinstance(hub, dict):
+                    continue
+                state = hub.get("connect_state")
+                if not isinstance(state, dict) or state.get("id") == "connected":
+                    return True
+            return False
+        except (httpx.HTTPError, ValueError):
+            return False
 
     @asynccontextmanager
     async def _filelist_lock(self, cid: str) -> AsyncIterator[None]:
@@ -166,16 +199,33 @@ class AirDCClient:
         season: int | None = None,
         extensions: tuple[str, ...] = (),
         folder_filter: Callable[[dict], bool] | None = None,
+        *,
+        background: bool = False,
+        season_inspect_max: int | None = None,
     ) -> list[SearchResult]:
         collected: dict[str, SearchResult] = {}
-        async with self.search_semaphore:
-            for variant in variants:
-                for result in await self._search_once(variant, season, extensions, folder_filter):
-                    existing = collected.get(result.release_id)
-                    if not existing or len(result.name) > len(existing.name):
-                        collected[result.release_id] = result
-                if collected:
-                    break
+        if not background:
+            self._active_interactive += 1
+            self._last_interactive_at = time.monotonic()
+        try:
+            async with self.search_semaphore:
+                for variant in variants:
+                    for result in await self._search_once(
+                        variant,
+                        season,
+                        extensions,
+                        folder_filter,
+                        season_inspect_max=season_inspect_max,
+                    ):
+                        existing = collected.get(result.release_id)
+                        if not existing or len(result.name) > len(existing.name):
+                            collected[result.release_id] = result
+                    if collected:
+                        break
+        finally:
+            if not background:
+                self._active_interactive = max(0, self._active_interactive - 1)
+                self._last_interactive_at = time.monotonic()
         return list(collected.values())
 
     @asynccontextmanager
@@ -202,7 +252,10 @@ class AirDCClient:
         season: int | None,
         extensions: tuple[str, ...],
         folder_filter: Callable[[dict], bool] | None = None,
+        *,
+        season_inspect_max: int | None = None,
     ) -> list[SearchResult]:
+        inspect_limit = self.settings.season_inspect_max if season_inspect_max is None else season_inspect_max
         try:
             async with self._search_session() as instance_id:
                 query_data: dict[str, object] = {"pattern": query}
@@ -220,7 +273,7 @@ class AirDCClient:
                     directory_query = {**query_data, "file_type": "directory"}
                     dir_raw = await self._collect_search_results(instance_id, directory_query)
                     raw = await self._inspect_ambiguous_season_folders(
-                        dir_raw, query, season, inspected_folders, folder_filter
+                        dir_raw, query, season, inspected_folders, folder_filter, season_inspect_max=inspect_limit
                     )
                     converted = self._convert_results(raw, query, season, extensions)
                     if converted:
@@ -230,7 +283,7 @@ class AirDCClient:
                             len(converted),
                         )
                         return converted
-                    if dir_raw and len(inspected_folders) < self.settings.season_inspect_max:
+                    if dir_raw and len(inspected_folders) < inspect_limit:
                         # El hub soportó file_type="directory" y ya inspeccionamos todas
                         # las carpetas candidatas; evitar un segundo hub_search evita
                         # chocar con el anti-flood del hub durante todo search_timeout.
@@ -239,26 +292,34 @@ class AirDCClient:
                 raw = await self._collect_search_results(instance_id, query_data)
                 if season is not None:
                     raw = await self._inspect_ambiguous_season_folders(
-                        raw, query, season, inspected_folders, folder_filter
+                        raw, query, season, inspected_folders, folder_filter, season_inspect_max=inspect_limit
                     )
                 return self._convert_results(raw, query, season, extensions)
         except (httpx.HTTPError, KeyError, ValueError) as exc:
             raise AirDCError(f"Falló la búsqueda '{query}': {exc}") from exc
 
-    async def search_directories(self, pattern: str) -> list[dict]:
+    async def search_directories(self, pattern: str, *, background: bool = False) -> list[dict]:
         """Busca solo carpetas y devuelve los resultados crudos de AirDC++.
 
         Se usa para música: un álbum es una carpeta y su ruta (con el artista en
         una carpeta superior) se necesita para validar y nombrar el resultado.
         """
-        async with self.search_semaphore:
-            try:
-                async with self._search_session() as instance_id:
-                    return await self._collect_search_results(
-                        instance_id, {"pattern": pattern, "file_type": "directory"}
-                    )
-            except (httpx.HTTPError, KeyError, ValueError) as exc:
-                raise AirDCError(f"Falló la búsqueda '{pattern}': {exc}") from exc
+        if not background:
+            self._active_interactive += 1
+            self._last_interactive_at = time.monotonic()
+        try:
+            async with self.search_semaphore:
+                try:
+                    async with self._search_session() as instance_id:
+                        return await self._collect_search_results(
+                            instance_id, {"pattern": pattern, "file_type": "directory"}
+                        )
+                except (httpx.HTTPError, KeyError, ValueError) as exc:
+                    raise AirDCError(f"Falló la búsqueda '{pattern}': {exc}") from exc
+        finally:
+            if not background:
+                self._active_interactive = max(0, self._active_interactive - 1)
+                self._last_interactive_at = time.monotonic()
 
     async def open_filelist_ids(self) -> set[str] | None:
         try:
@@ -700,8 +761,11 @@ class AirDCClient:
         season: int,
         inspected_folders: set[tuple[str, str]] | None = None,
         folder_filter: Callable[[dict], bool] | None = None,
+        *,
+        season_inspect_max: int | None = None,
     ) -> list[dict]:
         """Inspecciona listas parciales para carpetas genéricas, multitemporada y sospechosas."""
+        inspect_limit = self.settings.season_inspect_max if season_inspect_max is None else season_inspect_max
         already_verified = self._verified_season_folders(raw, season)
         seen_folders = inspected_folders if inspected_folders is not None else set()
         eligible: list[tuple[dict, bool]] = []
@@ -784,6 +848,8 @@ class AirDCClient:
         candidates: list[tuple[dict, bool]] = []
         candidate_cids: set[str] = set()
         for item, is_explicit in eligible:
+            if inspect_limit <= 0:
+                break
             users = item.get("users")
             user = users.get("user", {}) if isinstance(users, dict) else {}
             cid = str(user.get("cid") or "")
@@ -793,18 +859,49 @@ class AirDCClient:
             seen_folders.add((cid, folder_path))
             candidate_cids.add(cid)
             candidates.append((item, is_explicit))
-            if len(candidates) >= self.settings.season_inspect_max:
+            if len(candidates) >= inspect_limit:
                 break
 
-        semaphore = asyncio.Semaphore(self.settings.season_inspect_concurrency)
-        open_cids = await self.open_filelist_ids() if candidates else None
+        # Comprobar caché persistente de carpetas ya inspeccionadas (evita reabrir listas
+        # parciales a los mismos peers si la carpeta mantiene exactamente el mismo tamaño y ficheros).
+        cached_outcomes: list[tuple[dict, bool, str, dict | None]] = []
+        to_inspect: list[tuple[dict, bool, str, str, int, int, int]] = []
+        for item, is_explicit in candidates:
+            users = item.get("users")
+            user = users.get("user", {}) if isinstance(users, dict) else {}
+            cid = str(user.get("cid") or "")
+            folder_path = str(item.get("path") or "")
+            raw_type = item.get("type", {})
+            f_size = int(float(item.get("size", 0) or 0))
+            f_files = int(raw_type.get("files", 0) or 0) if isinstance(raw_type, dict) else 0
+            f_dirs = int(raw_type.get("directories", 0) or 0) if isinstance(raw_type, dict) else 0
+            if self.repository is not None:
+                hit, cached_status, cached_res = await self.repository.get_cached_folder_inspection(
+                    cid, folder_path, season, f_size, f_files, f_dirs
+                )
+                if hit:
+                    if cached_res is not None:
+                        cached_res = {**cached_res, "users": item.get("users"), "hits": item.get("hits", 1)}
+                    cached_outcomes.append((item, is_explicit, cached_status, cached_res))
+                    continue
+            to_inspect.append((item, is_explicit, cid, folder_path, f_size, f_files, f_dirs))
 
-        async def inspect(item: dict, is_explicit: bool) -> tuple[dict, bool, str, dict | None]:
+        semaphore = asyncio.Semaphore(self.settings.season_inspect_concurrency)
+        open_cids = await self.open_filelist_ids() if to_inspect else None
+
+        async def inspect(
+            item: dict, is_explicit: bool, cid: str, folder_path: str, f_size: int, f_files: int, f_dirs: int
+        ) -> tuple[dict, bool, str, dict | None]:
             async with semaphore:
                 status, result = await self._inspect_partial_filelist_detailed(item, query, season, open_cids)
-                return item, is_explicit, status, result
+            if self.repository is not None and status in {"verified", "invalid"}:
+                await self.repository.save_cached_folder_inspection(
+                    cid, folder_path, season, f_size, f_files, f_dirs, status, result
+                )
+            return item, is_explicit, status, result
 
-        inspected_outcomes = await asyncio.gather(*(inspect(item, is_exp) for item, is_exp in candidates))
+        live_outcomes = await asyncio.gather(*(inspect(*entry) for entry in to_inspect)) if to_inspect else []
+        inspected_outcomes = cached_outcomes + list(live_outcomes)
         suppressed_ids: set[int] = set()
         additions: list[dict] = []
         for orig_item, is_explicit, status, result in inspected_outcomes:
@@ -820,10 +917,12 @@ class AirDCClient:
         enriched.extend(additions)
         nonzero_rejected = {reason: count for reason, count in rejected.items() if count}
         logger.debug(
-            "Inspeccion profunda S%02d: dirs_raw=%d candidatos=%d verificados=%d suprimidos=%d descartados=%s",
+            "Inspeccion profunda S%02d: dirs_raw=%d candidatos=%d cache_hits=%d "
+            "verificados=%d suprimidos=%d descartados=%s",
             season,
             dirs_raw,
             len(candidates),
+            len(cached_outcomes),
             len(additions),
             len(suppressed_ids),
             nonzero_rejected,

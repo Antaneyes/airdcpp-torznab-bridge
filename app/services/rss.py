@@ -1,0 +1,767 @@
+"""RSS Virtual impulsado por demanda para Radarr/Sonarr/Lidarr sobre AirDC++.
+
+Combina dos modos (ambos 100 % opt-in vía ``RSS_ENABLED=true``):
+
+1. **Modo sincronizado con *arr** (``RSS_ARR_INSTANCES``): consulta periódicamente
+   las listas *Wanted/Missing* ya estrenadas/emitidas de Radarr, Sonarr y Lidarr,
+   deduplica objetivos entre instancias (p. ej. Radarr + Radarr-4K) y agrupa
+   temporadas completas para minimizar búsquedas en el hub.
+2. **Modo pasivo (Zero-Config)**: si no hay instancias *arr configuradas para un
+   tipo de medio, recuerda automáticamente las búsquedas sin descarga y las
+   reintenta con backoff exponencial hasta que expira su TTL.
+
+Un worker en segundo plano respeta estrictamente el presupuesto horario/diario,
+cede ante búsquedas interactivas, aplica jitter aleatorio y usa caché persistente
+de carpetas inspeccionadas para no reabrir listas parciales innecesariamente.
+Los hallazgos nuevos se publican en ``rss_items`` con ``discovered_at`` como
+``<pubDate>`` para que *arr los recoja en su RSS Sync nativo.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import random
+import time
+from collections import deque
+from datetime import UTC, datetime
+
+import httpx
+
+from app.config import Settings
+from app.models import WatchlistItem
+from app.services.airdcpp import AirDCClient, AirDCError
+from app.services.database import Repository
+from app.services.music import MusicSearchService
+from app.services.search import SearchService
+from app.utils.text import normalize_text
+
+logger = logging.getLogger(__name__)
+
+_INTERACTIVE_COOLDOWN_SECONDS = 45.0
+_SEASON_GROUP_THRESHOLD = 3
+_ONGOING_SEASON_EPISODE_CAP = 8
+_MAX_RSS_RESULTS_PER_TARGET = 8
+
+
+def _parse_iso_timestamp(value: str | None) -> int:
+    if not value or not isinstance(value, str):
+        return 0
+    raw = value.strip()
+    if not raw:
+        return 0
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return 0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return max(0, int(dt.timestamp()))
+
+
+def build_target_key(
+    media_type: str,
+    *,
+    title: str | None = None,
+    year: str | None = None,
+    imdb_id: str | None = None,
+    tmdb_id: str | None = None,
+    tvdb_id: str | None = None,
+    season: int | None = None,
+    episode: int | None = None,
+    artist: str | None = None,
+    album: str | None = None,
+) -> str:
+    if media_type == "music":
+        return f"music:{normalize_text(artist or '')}:{normalize_text(album or title or '')}"
+    if media_type == "tv":
+        if tvdb_id and str(tvdb_id).strip():
+            base = f"tv:tvdb:{str(tvdb_id).strip()}"
+        elif tmdb_id and str(tmdb_id).strip():
+            base = f"tv:tmdb:{str(tmdb_id).strip()}"
+        elif imdb_id and str(imdb_id).strip():
+            clean_imdb = imdb_id.strip().lower()
+            base = f"tv:imdb:{clean_imdb if clean_imdb.startswith('tt') else f'tt{clean_imdb}'}"
+        else:
+            base = f"tv:q:{normalize_text(title or '')}"
+        if season is not None and episode is not None:
+            return f"{base}:s{season:02d}e{episode:02d}"
+        if season is not None:
+            return f"{base}:s{season:02d}"
+        return base
+    # movie
+    if tmdb_id and str(tmdb_id).strip():
+        return f"movie:tmdb:{str(tmdb_id).strip()}"
+    if imdb_id and str(imdb_id).strip():
+        clean_imdb = imdb_id.strip().lower()
+        return f"movie:imdb:{clean_imdb if clean_imdb.startswith('tt') else f'tt{clean_imdb}'}"
+    return f"movie:q:{normalize_text(title or '')}:{year or ''}"
+
+
+def compute_next_check(
+    item: WatchlistItem,
+    now: int,
+    *,
+    had_new_hit: bool,
+    min_missing_age_hours: float = 0.0,
+    jitter: float = 1.0,
+) -> int:
+    """Calcula el siguiente instante de comprobación con backoff exponencial seguro para el hub."""
+    if had_new_hit:
+        # Dar margen de 24h a *arr para recogerlo por RSS Sync, descargarlo e importarlo.
+        return now + int(24 * 3600 * jitter)
+
+    if item.released_at > 0 and min_missing_age_hours > 0:
+        grace_until = item.released_at + int(min_missing_age_hours * 3600)
+        if grace_until > now:
+            return grace_until
+
+    ref_time = item.released_at if item.released_at > 0 else (item.created_at or now)
+    age_seconds = max(0, now - ref_time)
+    checks = item.check_count
+
+    if age_seconds < 7 * 86400 and checks <= 4:
+        base_delay = 4 * 3600
+    elif age_seconds < 30 * 86400 and checks <= 8:
+        base_delay = 18 * 3600
+    elif checks <= 14:
+        base_delay = 4 * 86400
+    else:
+        base_delay = 7 * 86400
+    return now + int(base_delay * jitter)
+
+
+class VirtualRssService:
+    def __init__(
+        self,
+        http: httpx.AsyncClient,
+        airdcpp: AirDCClient,
+        search_service: SearchService,
+        music_service: MusicSearchService,
+        repository: Repository,
+        settings: Settings,
+    ):
+        self.http = http
+        self.airdcpp = airdcpp
+        self.search_service = search_service
+        self.music_service = music_service
+        self.repository = repository
+        self.settings = settings
+        self._stop_event = asyncio.Event()
+        self._task: asyncio.Task[None] | None = None
+        self._search_timestamps: deque[float] = deque()
+        self._last_sync_at: float = 0.0
+        self._last_prune_at: float = 0.0
+        self._last_synced_count: int | None = None
+        self._configured_media_types: set[str] = self._detect_configured_media_types()
+
+    def _detect_configured_media_types(self) -> set[str]:
+        types: set[str] = set()
+        for _, kind, _, _ in self.settings.parsed_arr_instances():
+            if kind == "radarr":
+                types.add("movie")
+            elif kind == "sonarr":
+                types.add("tv")
+            elif kind == "lidarr" and self.settings.music_enabled:
+                types.add("music")
+        return types
+
+    def start(self) -> None:
+        if not self.settings.rss_enabled or self.settings.testing:
+            return
+        if self._task is not None and not self._task.done():
+            return
+        self._stop_event.clear()
+        self._task = asyncio.create_task(self._worker_loop(), name="virtual-rss-worker")
+        instances = self.settings.parsed_arr_instances()
+        mode = (
+            f"arr({','.join(name for name, _, _, _ in instances)})"
+            if instances
+            else "pasivo (zero-config)"
+        )
+        logger.info(
+            "RSS Virtual activado | modo=%s intervalo=%ds limite=%d/h,%d/dia espera_estreno=%.1fh",
+            mode,
+            self.settings.rss_search_interval,
+            self.settings.rss_max_searches_per_hour,
+            self.settings.rss_max_searches_per_day,
+            self.settings.rss_min_missing_age_hours,
+        )
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+
+    def _prune_budget(self, now_mono: float) -> None:
+        cutoff_day = now_mono - 86400.0
+        while self._search_timestamps and self._search_timestamps[0] < cutoff_day:
+            self._search_timestamps.popleft()
+
+    def budget_counts(self, now_mono: float | None = None) -> tuple[int, int]:
+        now_m = time.monotonic() if now_mono is None else now_mono
+        self._prune_budget(now_m)
+        cutoff_hour = now_m - 3600.0
+        last_hour = sum(1 for ts in self._search_timestamps if ts >= cutoff_hour)
+        return last_hour, len(self._search_timestamps)
+
+    def has_budget(self, now_mono: float | None = None) -> bool:
+        last_hour, last_day = self.budget_counts(now_mono)
+        return (
+            last_hour < self.settings.rss_max_searches_per_hour
+            and last_day < self.settings.rss_max_searches_per_day
+        )
+
+    async def record_passive_search(
+        self,
+        *,
+        media_type: str,
+        category: str,
+        query: str | None = None,
+        imdb_id: str | None = None,
+        tmdb_id: str | None = None,
+        tvdb_id: str | None = None,
+        season: int | None = None,
+        episode: int | None = None,
+        artist: str | None = None,
+        album: str | None = None,
+    ) -> bool:
+        """Guarda una búsqueda de *arr en la watchlist pasiva si no hay sync *arr para ese medio."""
+        if not self.settings.rss_enabled:
+            return False
+        if media_type in self._configured_media_types:
+            return False
+        title = (query or "").strip() or (
+            " - ".join(p for p in (artist, album) if p) if media_type == "music" else ""
+        )
+        if not any((title, imdb_id, tmdb_id, tvdb_id, artist, album)):
+            return False
+        now = int(time.time())
+        key = build_target_key(
+            media_type,
+            title=title,
+            imdb_id=imdb_id,
+            tmdb_id=tmdb_id,
+            tvdb_id=tvdb_id,
+            season=season,
+            episode=episode,
+            artist=artist,
+            album=album,
+        )
+        # No rebuscar inmediatamente algo que *arr acaba de buscar en vivo: esperar al menos 1h.
+        first_recheck = now + max(self.settings.rss_search_interval, 3600)
+        expires_at = now + self.settings.rss_watchlist_ttl_days * 86400
+        item = WatchlistItem(
+            target_key=key,
+            source="passive",
+            media_type=media_type,
+            category=category,
+            title=title or key,
+            imdb_id=imdb_id,
+            tmdb_id=tmdb_id,
+            tvdb_id=tvdb_id,
+            season=season,
+            episode=episode,
+            artist=artist,
+            album=album,
+            released_at=0,
+            created_at=now,
+            last_seen_at=now,
+            next_check_at=first_recheck,
+            expires_at=expires_at,
+        )
+        await self.repository.upsert_passive_watchlist(item, now)
+        logger.debug("Watchlist pasiva registrada: %s (próxima revisión en >=1h)", key)
+        return True
+
+    async def sync_arr_wanted(self) -> tuple[int, int]:
+        """Consulta las instancias Radarr/Sonarr/Lidarr configuradas y sincroniza rss_watchlist."""
+        instances = self.settings.parsed_arr_instances()
+        if not instances:
+            return 0, 0
+        now = int(time.time())
+        grace_seconds = int(self.settings.rss_min_missing_age_hours * 3600)
+        collected: dict[str, WatchlistItem] = {}
+        synced_media_types: set[str] = set()
+
+        for name, kind, url, api_key in instances:
+            try:
+                if kind == "radarr":
+                    items = await self._fetch_radarr_missing(url, api_key, now, grace_seconds)
+                    synced_media_types.add("movie")
+                elif kind == "sonarr":
+                    items = await self._fetch_sonarr_missing(url, api_key, now, grace_seconds)
+                    synced_media_types.add("tv")
+                elif kind == "lidarr" and self.settings.music_enabled:
+                    items = await self._fetch_lidarr_missing(url, api_key, now, grace_seconds)
+                    synced_media_types.add("music")
+                else:
+                    continue
+                for item in items:
+                    existing = collected.get(item.target_key)
+                    if existing is None:
+                        collected[item.target_key] = item
+                    else:
+                        # Conservar la fecha de estreno más reciente y los IDs más completos.
+                        existing.released_at = max(existing.released_at, item.released_at)
+                        existing.imdb_id = existing.imdb_id or item.imdb_id
+                        existing.tmdb_id = existing.tmdb_id or item.tmdb_id
+                        existing.tvdb_id = existing.tvdb_id or item.tvdb_id
+                        existing.next_check_at = min(existing.next_check_at, item.next_check_at)
+            except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+                logger.warning("No se pudo sincronizar wanted de %s: %s", name, exc)
+
+        if not synced_media_types:
+            return 0, 0
+        deduped = list(collected.values())
+        added, removed = await self.repository.sync_arr_watchlist(deduped, synced_media_types, now)
+        self._last_sync_at = time.monotonic()
+        if self._last_synced_count != len(deduped) or removed > 0:
+            logger.info(
+                "RSS sync *arr | objetivos=%d (resueltos=%d)",
+                len(deduped),
+                removed,
+            )
+            self._last_synced_count = len(deduped)
+        else:
+            logger.debug("RSS sync *arr sin cambios | objetivos=%d", len(deduped))
+        return len(deduped), removed
+
+    async def _arr_get(self, url: str, api_key: str, path: str) -> object:
+        response = await self.http.get(
+            f"{url}{path}",
+            headers={"X-Api-Key": api_key},
+            timeout=15.0,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def _fetch_radarr_missing(
+        self, url: str, api_key: str, now: int, grace_seconds: int
+    ) -> list[WatchlistItem]:
+        movies = await self._arr_get(url, api_key, "/api/v3/movie")
+        if not isinstance(movies, list):
+            return []
+        items: list[WatchlistItem] = []
+        for movie in movies:
+            if not isinstance(movie, dict):
+                continue
+            if not movie.get("monitored") or movie.get("hasFile"):
+                continue
+            if not movie.get("isAvailable") or str(movie.get("status") or "").lower() in {"announced", "tba"}:
+                continue
+            title = str(movie.get("title") or "").strip()
+            if not title:
+                continue
+            year = str(movie["year"]) if movie.get("year") else None
+            tmdb_id = str(movie["tmdbId"]) if movie.get("tmdbId") else None
+            imdb_id = str(movie["imdbId"]).strip() if movie.get("imdbId") else None
+            released_at = (
+                _parse_iso_timestamp(movie.get("digitalRelease"))
+                or _parse_iso_timestamp(movie.get("physicalRelease"))
+                or _parse_iso_timestamp(movie.get("inCinemas"))
+                or _parse_iso_timestamp(movie.get("added"))
+            )
+            if released_at > now:
+                continue
+            next_check = released_at + grace_seconds if released_at > 0 and grace_seconds > 0 else now
+            key = build_target_key("movie", title=title, year=year, imdb_id=imdb_id, tmdb_id=tmdb_id)
+            items.append(
+                WatchlistItem(
+                    target_key=key,
+                    source="arr",
+                    media_type="movie",
+                    category="2000",
+                    title=title,
+                    year=year,
+                    imdb_id=imdb_id,
+                    tmdb_id=tmdb_id,
+                    released_at=released_at,
+                    created_at=now,
+                    last_seen_at=now,
+                    next_check_at=next_check,
+                )
+            )
+        if self.settings.rss_include_cutoff:
+            cutoff_data = await self._arr_get(url, api_key, "/api/v3/wanted/cutoff?pageSize=250&monitored=true")
+            records = cutoff_data.get("records", []) if isinstance(cutoff_data, dict) else []
+            seen_keys = {item.target_key for item in items}
+            for movie in records:
+                if not isinstance(movie, dict) or not movie.get("monitored") or not movie.get("isAvailable"):
+                    continue
+                title = str(movie.get("title") or "").strip()
+                if not title:
+                    continue
+                year = str(movie["year"]) if movie.get("year") else None
+                tmdb_id = str(movie["tmdbId"]) if movie.get("tmdbId") else None
+                imdb_id = str(movie["imdbId"]).strip() if movie.get("imdbId") else None
+                key = build_target_key("movie", title=title, year=year, imdb_id=imdb_id, tmdb_id=tmdb_id)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                items.append(
+                    WatchlistItem(
+                        target_key=key,
+                        source="arr",
+                        media_type="movie",
+                        category="2000",
+                        title=title,
+                        year=year,
+                        imdb_id=imdb_id,
+                        tmdb_id=tmdb_id,
+                        released_at=0,
+                        created_at=now,
+                        last_seen_at=now,
+                        next_check_at=now + 3600,
+                    )
+                )
+        return items
+
+    async def _fetch_sonarr_missing(
+        self, url: str, api_key: str, now: int, grace_seconds: int
+    ) -> list[WatchlistItem]:
+        series_raw = await self._arr_get(url, api_key, "/api/v3/series")
+        series_by_id: dict[int, dict] = {}
+        if isinstance(series_raw, list):
+            for entry in series_raw:
+                if isinstance(entry, dict) and entry.get("id") is not None:
+                    series_by_id[int(entry["id"])] = entry
+
+        missing_records: list[dict] = []
+        for page in range(1, 5):
+            data = await self._arr_get(
+                url,
+                api_key,
+                f"/api/v3/wanted/missing?page={page}&pageSize=250&sortKey=airDateUtc&sortDirection=descending&monitored=true",
+            )
+            if not isinstance(data, dict):
+                break
+            batch = data.get("records", [])
+            if not isinstance(batch, list) or not batch:
+                break
+            missing_records.extend(r for r in batch if isinstance(r, dict))
+            if len(missing_records) >= int(data.get("totalRecords", 0) or 0) or len(batch) < 250:
+                break
+
+        # Agrupar episodios emitidos faltantes por (seriesId, seasonNumber)
+        grouped: dict[tuple[int, int], list[tuple[int, int]]] = {}
+        for rec in missing_records:
+            if not rec.get("monitored") or rec.get("hasFile"):
+                continue
+            sid = rec.get("seriesId")
+            season = rec.get("seasonNumber")
+            ep = rec.get("episodeNumber")
+            if sid is None or season is None or ep is None:
+                continue
+            air_ts = _parse_iso_timestamp(rec.get("airDateUtc"))
+            if air_ts <= 0 or air_ts > now:
+                continue
+            grouped.setdefault((int(sid), int(season)), []).append((int(ep), air_ts))
+
+        items: list[WatchlistItem] = []
+        for (sid, season), eps in grouped.items():
+            series = series_by_id.get(sid, {})
+            title = str(series.get("title") or "").strip()
+            if not title:
+                continue
+            year = str(series["year"]) if series.get("year") else None
+            tvdb_id = str(series["tvdbId"]) if series.get("tvdbId") else None
+            imdb_id = str(series["imdbId"]).strip() if series.get("imdbId") else None
+            tmdb_id = str(series["tmdbId"]) if series.get("tmdbId") else None
+
+            # Comprobar si la temporada ya terminó de emitirse (pack de temporada) o sigue en emisión
+            # (episodios sueltos, salvo temporadas muy largas con >=8 faltantes).
+            season_stats: dict = {}
+            for sea_entry in series.get("seasons") or []:
+                if isinstance(sea_entry, dict) and sea_entry.get("seasonNumber") == season:
+                    season_stats = sea_entry.get("statistics") or {}
+                    break
+            ep_aired = int(season_stats.get("episodeCount", 0) or 0)
+            ep_total = int(season_stats.get("totalEpisodeCount", 0) or 0)
+            season_finished = ep_total > 0 and ep_aired >= ep_total
+            use_season_pack = season > 0 and (
+                (len(eps) >= _SEASON_GROUP_THRESHOLD and (season_finished or ep_total == 0))
+                or len(eps) >= _ONGOING_SEASON_EPISODE_CAP
+            )
+
+            if use_season_pack:
+                latest_air = max(air_ts for _, air_ts in eps)
+                next_check = latest_air + grace_seconds if grace_seconds > 0 else now
+                key = build_target_key(
+                    "tv", title=title, tvdb_id=tvdb_id, tmdb_id=tmdb_id, imdb_id=imdb_id, season=season
+                )
+                items.append(
+                    WatchlistItem(
+                        target_key=key,
+                        source="arr",
+                        media_type="tv",
+                        category="5000",
+                        title=title,
+                        year=year,
+                        imdb_id=imdb_id,
+                        tmdb_id=tmdb_id,
+                        tvdb_id=tvdb_id,
+                        season=season,
+                        episode=None,
+                        released_at=latest_air,
+                        created_at=now,
+                        last_seen_at=now,
+                        next_check_at=next_check,
+                    )
+                )
+            else:
+                for ep_num, air_ts in sorted(eps):
+                    next_check = air_ts + grace_seconds if grace_seconds > 0 else now
+                    key = build_target_key(
+                        "tv",
+                        title=title,
+                        tvdb_id=tvdb_id,
+                        tmdb_id=tmdb_id,
+                        imdb_id=imdb_id,
+                        season=season,
+                        episode=ep_num,
+                    )
+                    items.append(
+                        WatchlistItem(
+                            target_key=key,
+                            source="arr",
+                            media_type="tv",
+                            category="5000",
+                            title=title,
+                            year=year,
+                            imdb_id=imdb_id,
+                            tmdb_id=tmdb_id,
+                            tvdb_id=tvdb_id,
+                            season=season,
+                            episode=ep_num,
+                            released_at=air_ts,
+                            created_at=now,
+                            last_seen_at=now,
+                            next_check_at=next_check,
+                        )
+                    )
+        return items
+
+    async def _fetch_lidarr_missing(
+        self, url: str, api_key: str, now: int, grace_seconds: int
+    ) -> list[WatchlistItem]:
+        data = await self._arr_get(url, api_key, "/api/v1/wanted/missing?page=1&pageSize=250&includeArtist=true")
+        records = data.get("records", []) if isinstance(data, dict) else []
+        items: list[WatchlistItem] = []
+        for rec in records:
+            if not isinstance(rec, dict) or not rec.get("monitored"):
+                continue
+            album = str(rec.get("title") or "").strip()
+            artist_obj = rec.get("artist")
+            artist = str(artist_obj.get("artistName") or "").strip() if isinstance(artist_obj, dict) else ""
+            if not album:
+                continue
+            released_at = _parse_iso_timestamp(rec.get("releaseDate"))
+            if released_at > now:
+                continue
+            next_check = released_at + grace_seconds if released_at > 0 and grace_seconds > 0 else now
+            key = build_target_key("music", artist=artist, album=album)
+            items.append(
+                WatchlistItem(
+                    target_key=key,
+                    source="arr",
+                    media_type="music",
+                    category="3000",
+                    title=f"{artist} - {album}" if artist else album,
+                    artist=artist or None,
+                    album=album,
+                    released_at=released_at,
+                    created_at=now,
+                    last_seen_at=now,
+                    next_check_at=next_check,
+                )
+            )
+        return items
+
+    async def check_one_due_item(self, *, ignore_budget: bool = False) -> tuple[WatchlistItem | None, int]:
+        """Ejecuta 1 búsqueda controlada de fondo para el siguiente objetivo vencido."""
+        if not ignore_budget and not self.has_budget():
+            logger.debug("RSS worker: presupuesto horario/diario alcanzado, esperando")
+            return None, 0
+        if self.airdcpp.is_busy_for_background(_INTERACTIVE_COOLDOWN_SECONDS):
+            logger.debug("RSS worker: cediendo paso a búsqueda interactiva reciente")
+            return None, 0
+        if not await self.airdcpp.has_connected_hub():
+            logger.debug("RSS worker: sin hub conectado en AirDC++, esperando")
+            return None, 0
+
+        now = int(time.time())
+        item = await self.repository.next_due_watchlist_item(now)
+        if item is None:
+            return None, 0
+
+        self._search_timestamps.append(time.monotonic())
+        try:
+            if item.media_type == "music":
+                results = await self.music_service.search(
+                    None,
+                    item.artist,
+                    item.album or item.title,
+                    max_variants=self.settings.rss_max_variants,
+                    background=True,
+                )
+            else:
+                query_arg = None if (item.tmdb_id or item.tvdb_id or item.imdb_id) else item.title
+                results = await self.search_service.search(
+                    query_arg,
+                    item.category,
+                    item.imdb_id,
+                    item.tmdb_id,
+                    item.tvdb_id,
+                    item.season,
+                    item.episode,
+                    max_variants=self.settings.rss_max_variants,
+                    background=True,
+                    season_inspect_max=self.settings.rss_season_inspect_max,
+                )
+        except AirDCError as exc:
+            logger.warning("RSS worker: error buscando %r en AirDC++: %s", item.title, exc)
+            # Reintentar en 30 min sin penalizar el backoff por fallo temporal de AirDC++.
+            await self.repository.update_watchlist_check(
+                item.target_key, now, now + 1800, item.check_count, item.last_found_count, False
+            )
+            return item, 0
+
+        curated = self._curate_rss_results(results)
+        new_hits = await self.repository.record_rss_results(item, curated, now)
+        updated_item = item.model_copy(update={"check_count": item.check_count + 1})
+        jitter = random.uniform(0.85, 1.15)
+        next_check = compute_next_check(
+            updated_item,
+            now,
+            had_new_hit=new_hits > 0,
+            min_missing_age_hours=self.settings.rss_min_missing_age_hours,
+            jitter=jitter,
+        )
+        await self.repository.update_watchlist_check(
+            item.target_key,
+            now,
+            next_check,
+            updated_item.check_count,
+            len(curated),
+            new_hits > 0,
+        )
+        if new_hits > 0:
+            logger.info(
+                "RSS hallazgo | %s -> %d nuevo(s) resultado(s) añadidos al feed (seleccionados=%d/%d)",
+                self._item_label(item),
+                new_hits,
+                len(curated),
+                len(results),
+            )
+        else:
+            logger.debug(
+                "RSS revisión sin novedades | %s (resultados=%d, intento=%d, próxima=%dh)",
+                self._item_label(item),
+                len(results),
+                updated_item.check_count,
+                max(1, (next_check - now) // 3600),
+            )
+        return item, new_hits
+
+    @staticmethod
+    def _curate_rss_results(results: list, limit: int = _MAX_RSS_RESULTS_PER_TARGET) -> list:
+        """Deduplica copias idénticas de distintos peers y equilibra calidades (4K + 1080p + otras)."""
+        if not results:
+            return []
+        deduped = []
+        seen: set[tuple[str, int]] = set()
+        for res in results:
+            sig = (res.name.casefold().strip(), int(res.size // (100 * 1024 * 1024)))
+            if sig in seen:
+                continue
+            seen.add(sig)
+            deduped.append(res)
+        if len(deduped) <= limit:
+            return deduped
+        uhd = [r for r in deduped if "2160p" in r.name.lower() or "4k" in r.name.lower()]
+        fhd = [r for r in deduped if r not in uhd and "1080p" in r.name.lower()]
+        other = [r for r in deduped if r not in uhd and r not in fhd]
+        selected: list = []
+        for bucket, quota in ((uhd, 4), (fhd, 4), (other, 2)):
+            for res in bucket[:quota]:
+                if len(selected) < limit and res not in selected:
+                    selected.append(res)
+        if len(selected) < limit:
+            for res in deduped:
+                if res not in selected:
+                    selected.append(res)
+                    if len(selected) >= limit:
+                        break
+        return selected
+
+    @staticmethod
+    def _item_label(item: WatchlistItem) -> str:
+        if item.media_type == "tv":
+            suffix = (
+                f" S{item.season:02d}E{item.episode:02d}"
+                if item.season is not None and item.episode is not None
+                else (f" S{item.season:02d}" if item.season is not None else "")
+            )
+            return f"Serie {item.title!r}{suffix}"
+        if item.media_type == "music":
+            return f"Música {item.title!r}"
+        return f"Película {item.title!r}" + (f" ({item.year})" if item.year else "")
+
+    async def _worker_loop(self) -> None:
+        # Pequeña espera inicial tras el arranque para no interferir con peticiones de inicio.
+        if await self._sleep(15.0):
+            return
+        while not self._stop_event.is_set():
+            try:
+                now_mono = time.monotonic()
+                if now_mono - self._last_sync_at >= self.settings.rss_sync_interval:
+                    await self.sync_arr_wanted()
+                if now_mono - self._last_prune_at >= 86400.0:
+                    await self.repository.prune_old_rss_items(self.settings.rss_retention_days)
+                    await self.repository.prune_folder_cache()
+                    self._last_prune_at = now_mono
+                item, _ = await self.check_one_due_item()
+                if item is None:
+                    delay = min(60.0, float(self.settings.rss_search_interval))
+                else:
+                    delay = float(self.settings.rss_search_interval) * random.uniform(0.85, 1.25)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Error inesperado en el worker RSS Virtual")
+                delay = 60.0
+            if await self._sleep(delay):
+                return
+
+    async def _sleep(self, seconds: float) -> bool:
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=max(0.1, seconds))
+            return True
+        except TimeoutError:
+            return False
+
+    async def status(self) -> dict[str, object]:
+        stats = await self.repository.rss_stats()
+        last_hour, last_day = self.budget_counts()
+        instances = [
+            {"name": name, "type": kind}
+            for name, kind, _, _ in self.settings.parsed_arr_instances()
+        ]
+        return {
+            "enabled": self.settings.rss_enabled,
+            "instances": instances,
+            "watchlist": stats["watchlist"],
+            "rss_items": stats["rss_items"],
+            "folder_cache": stats["folder_cache"],
+            "searches_last_hour": last_hour,
+            "searches_last_day": last_day,
+            "max_per_hour": self.settings.rss_max_searches_per_hour,
+            "max_per_day": self.settings.rss_max_searches_per_day,
+        }

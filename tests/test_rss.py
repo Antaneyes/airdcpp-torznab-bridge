@@ -1,0 +1,500 @@
+import json
+import time
+import xml.etree.ElementTree as ET
+from datetime import UTC, datetime, timedelta
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+
+from app.config import Settings
+from app.main import create_app
+from app.models import SearchResult, WatchlistItem
+from app.services.airdcpp import AirDCClient
+from app.services.database import Repository
+from app.services.metadata import MediaMetadata
+from app.services.rss import build_target_key, compute_next_check
+
+
+def test_parse_arr_instances_compact_and_json():
+    s1 = Settings(
+        testing=True,
+        rss_arr_instances=SecretStr(
+            "radarr|http://radarr:7878/|KEY1, radarr4k|http://radarr4k:7879|KEY2, sonarr|http://sonarr:8989|KEY3"
+        ),
+    )
+    assert s1.parsed_arr_instances() == [
+        ("radarr", "radarr", "http://radarr:7878", "KEY1"),
+        ("radarr4k", "radarr", "http://radarr4k:7879", "KEY2"),
+        ("sonarr", "sonarr", "http://sonarr:8989", "KEY3"),
+    ]
+
+    s2 = Settings(
+        testing=True,
+        rss_arr_instances=SecretStr(
+            json.dumps([{"name": "sonarr-4k", "url": "http://sonarr4k:8990/", "api_key": "K4"}])
+        ),
+    )
+    assert s2.parsed_arr_instances() == [("sonarr-4k", "sonarr", "http://sonarr4k:8990", "K4")]
+
+    with pytest.raises(ValueError, match="no soportado"):
+        Settings(testing=True, rss_arr_instances=SecretStr("bazarr|http://bazarr:6767|KEY")).parsed_arr_instances()
+
+
+def test_compute_next_check_grace_period_and_exponential_backoff():
+    now = 1_800_000_000
+    # Estreno de hace 2 horas con margen de 12h -> espera 10h más para dar prioridad a Prowlarr
+    recent_release = WatchlistItem(
+        target_key="movie:tmdb:1",
+        media_type="movie",
+        category="2000",
+        title="Nueva",
+        released_at=now - 2 * 3600,
+        created_at=now,
+        check_count=0,
+    )
+    assert compute_next_check(recent_release, now, had_new_hit=False, min_missing_age_hours=12.0) == now + 10 * 3600
+
+    # Estreno de hace 2 días (<7d), intento 1 -> 4 horas
+    fresh = recent_release.model_copy(update={"released_at": now - 2 * 86400, "check_count": 1})
+    assert compute_next_check(fresh, now, had_new_hit=False, min_missing_age_hours=12.0) == now + 4 * 3600
+
+    # Faltante de 15 días, intento 5 -> 18 horas
+    medium = recent_release.model_copy(update={"released_at": now - 15 * 86400, "check_count": 5})
+    assert compute_next_check(medium, now, had_new_hit=False, min_missing_age_hours=12.0) == now + 18 * 3600
+
+    # Backlog viejo (>30d), intento 10 -> 4 días; intento 16 -> 7 días
+    old = recent_release.model_copy(update={"released_at": now - 90 * 86400, "check_count": 10})
+    assert compute_next_check(old, now, had_new_hit=False, min_missing_age_hours=12.0) == now + 4 * 86400
+    ancient = old.model_copy(update={"check_count": 16})
+    assert compute_next_check(ancient, now, had_new_hit=False, min_missing_age_hours=12.0) == now + 7 * 86400
+
+    # Con hallazgo nuevo -> enfriamiento de 24 horas
+    assert compute_next_check(fresh, now, had_new_hit=True, min_missing_age_hours=12.0) == now + 24 * 3600
+
+
+async def test_persistent_folder_inspection_cache_avoids_repeated_filelists(tmp_path):
+    repo = Repository(tmp_path / "bridge.db")
+    await repo.initialize()
+
+    filelist_opens = 0
+    locations: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal filelist_opens
+        path = request.url.path
+        if path == "/api/v1/filelists" and request.method == "GET":
+            return httpx.Response(200, json=[])
+        if path == "/api/v1/filelists" and request.method == "POST":
+            filelist_opens += 1
+            payload = json.loads(request.content.decode())
+            cid = payload["user"]["cid"]
+            locations[cid] = payload["directory"]
+            return httpx.Response(200, json={"id": cid})
+        if path.startswith("/api/v1/filelists/") and "/items/" in path:
+            cid = path.split("/")[4]
+            loc = locations[cid]
+            return httpx.Response(
+                200,
+                json={
+                    "list_path": loc,
+                    "items": [
+                        {
+                            "name": "Temporada 1",
+                            "path": f"{loc}Temporada 1/",
+                            "size": 10 * 1024**3,
+                            "type": {"id": "directory", "files": 10, "directories": 0},
+                        }
+                    ],
+                },
+            )
+        if path.startswith("/api/v1/filelists/") and request.method == "GET":
+            cid = path.split("/")[4]
+            return httpx.Response(200, json={"state": {"id": "loaded"}, "location": {"path": locations[cid]}})
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = AirDCClient(http, Settings(testing=True, airdcpp_url="http://airdcpp"), repository=repo)
+
+    raw_folder = [
+        {
+            "id": 1,
+            "name": "Teen Titans Go!",
+            "path": "/Series/Teen Titans Go!/",
+            "size": 50 * 1024**3,
+            "type": {"id": "directory", "files": 26, "directories": 1},
+            "users": {"count": 1, "user": {"cid": "CID-PEER-1", "hub_url": "adc://hub"}},
+        }
+    ]
+    # 1ª vez buscando S06: abre lista parcial, confirma que no está S06 y cachea 'invalid'
+    await client._inspect_ambiguous_season_folders(raw_folder, "Teen Titans Go!", 6)
+    assert filelist_opens == 1
+
+    # 2ª vez con mismo tamaño y ficheros: HIT de caché -> 0 aperturas de lista parcial al peer!
+    await client._inspect_ambiguous_season_folders(raw_folder, "Teen Titans Go!", 6)
+    assert filelist_opens == 1
+
+    # 3ª vez: el peer sube la temporada 6 (cambia size y directories) -> invalida caché y re-inspecciona!
+    raw_updated = [
+        {
+            **raw_folder[0],
+            "size": 65 * 1024**3,
+            "type": {"id": "directory", "files": 52, "directories": 2},
+        }
+    ]
+    await client._inspect_ambiguous_season_folders(raw_updated, "Teen Titans Go!", 6)
+    assert filelist_opens == 2
+    await http.aclose()
+
+
+async def test_arr_sync_dedup_season_grouping_and_rss_feed(tmp_path):
+    now_dt = datetime.now(UTC)
+    old_iso = (now_dt - timedelta(days=5)).isoformat().replace("+00:00", "Z")
+    brand_new_iso = (now_dt - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    future_iso = (now_dt + timedelta(days=5)).isoformat().replace("+00:00", "Z")
+
+    radarr_movies = [
+        {
+            "id": 1,
+            "title": "Matrix",
+            "year": 1999,
+            "tmdbId": 603,
+            "imdbId": "tt0133093",
+            "monitored": True,
+            "hasFile": False,
+            "isAvailable": True,
+            "digitalRelease": old_iso,
+        },
+        {
+            "id": 2,
+            "title": "Estreno Reciente",
+            "year": 2026,
+            "tmdbId": 9999,
+            "monitored": True,
+            "hasFile": False,
+            "isAvailable": True,
+            "digitalRelease": brand_new_iso,
+        },
+        {
+            "id": 3,
+            "title": "Sin Estrenar",
+            "year": 2027,
+            "tmdbId": 8888,
+            "monitored": True,
+            "hasFile": False,
+            "isAvailable": False,
+            "digitalRelease": future_iso,
+        },
+    ]
+
+    sonarr_series = [{"id": 10, "title": "Lucifer", "year": 2016, "tvdbId": 295685, "imdbId": "tt4052886"}]
+    sonarr_missing = {
+        "totalRecords": 5,
+        "records": [
+            # 3 episodios faltantes en S05 -> se agrupa en 1 única búsqueda de temporada S05
+            {
+                "seriesId": 10,
+                "seasonNumber": 5,
+                "episodeNumber": 1,
+                "monitored": True,
+                "hasFile": False,
+                "airDateUtc": old_iso,
+            },
+            {
+                "seriesId": 10,
+                "seasonNumber": 5,
+                "episodeNumber": 2,
+                "monitored": True,
+                "hasFile": False,
+                "airDateUtc": old_iso,
+            },
+            {
+                "seriesId": 10,
+                "seasonNumber": 5,
+                "episodeNumber": 3,
+                "monitored": True,
+                "hasFile": False,
+                "airDateUtc": old_iso,
+            },
+            # 1 episodio faltante en S06 -> búsqueda individual S06E01
+            {
+                "seriesId": 10,
+                "seasonNumber": 6,
+                "episodeNumber": 1,
+                "monitored": True,
+                "hasFile": False,
+                "airDateUtc": old_iso,
+            },
+            # Episodio futuro -> se ignora
+            {
+                "seriesId": 10,
+                "seasonNumber": 6,
+                "episodeNumber": 2,
+                "monitored": True,
+                "hasFile": False,
+                "airDateUtc": future_iso,
+            },
+        ],
+    }
+
+    settings = Settings(
+        data_dir=tmp_path,
+        testing=True,
+        rss_enabled=True,
+        rss_min_missing_age_hours=12.0,
+        rss_max_searches_per_hour=2,
+        rss_max_searches_per_day=5,
+        rss_arr_instances=SecretStr(
+            "radarr|http://radarr.local|KEY-R1,radarr4k|http://radarr4k.local|KEY-R2,sonarr|http://sonarr.local|KEY-S1"
+        ),
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        # Antes de encontrar nada, /api?t=movie devuelve el dummy de validación para que pase Test en *arr
+        resp_empty = client.get("/api?t=movie&cat=2000")
+        assert resp_empty.status_code == 200
+        assert "Resultado de validación" in resp_empty.text
+
+        # Mockear respuestas HTTP de Radarr, Radarr-4K (duplicando Matrix!) y Sonarr
+        async def fake_arr_get(url: str, _api_key: str, path: str):
+            if "radarr" in url and path == "/api/v3/movie":
+                return radarr_movies
+            if "sonarr" in url and path == "/api/v3/series":
+                return sonarr_series
+            if "sonarr" in url and path.startswith("/api/v3/wanted/missing"):
+                return sonarr_missing
+            return []
+
+        rss = app.state.rss_service
+        rss._arr_get = fake_arr_get
+
+        total_targets, removed = await rss.sync_arr_wanted()
+        # Matrix (deduplicado entre radarr+radarr4k) + Estreno Reciente + Lucifer S05 + Lucifer S06E01 = 4
+        assert total_targets == 4
+        assert removed == 0
+
+        # Simular hub conectado + resultado real para la primera búsqueda del worker
+        async def fake_connected():
+            return True
+
+        async def fake_details(query, imdb_id, tmdb_id, tvdb_id, media_type):
+            if tmdb_id == "603":
+                return MediaMetadata(titles=["Matrix"], year="1999", canonical_title="Matrix")
+            return MediaMetadata(titles=["Lucifer"], year="2016", canonical_title="Lucifer")
+
+        async def fake_search(variants, season=None, extensions=(), folder_filter=None, **kwargs):
+            if season == 5:
+                return [
+                    SearchResult(
+                        release_id="c" * 40,
+                        name="Lucifer S05 1080p WEB-DL SPANISH",
+                        size=20 * 1024**3,
+                        item_type="bundle",
+                        published_at=1500000000,  # Fecha vieja en disco -> RSS debe usar discovered_at actual!
+                    )
+                ]
+            if any("S06E01" in v or "6x01" in v for v in variants):
+                return []
+            return [
+                SearchResult(
+                    release_id="a" * 40,
+                    name="Matrix (1999) 2160p BDRemux SPANISH.mkv",
+                    size=45 * 1024**3,
+                    item_type="file",
+                    tth="TTHMATRIX4K",
+                    published_at=1500000000,
+                )
+            ]
+
+        app.state.airdcpp.has_connected_hub = fake_connected
+        app.state.search_service.metadata.details = fake_details
+        app.state.airdcpp.search = fake_search
+
+        # Ejecutar 2 comprobaciones (hasta el presupuesto rss_max_searches_per_hour=2)
+        item1, hits1 = await rss.check_one_due_item()
+        item2, hits2 = await rss.check_one_due_item()
+        assert item1 is not None and item2 is not None
+        assert hits1 + hits2 >= 1
+
+        # 3ª comprobación bloqueada por presupuesto horario (max=2/h) -> seguridad anti-flood!
+        item3, hits3 = await rss.check_one_due_item()
+        assert item3 is None and hits3 == 0
+
+        # Comprobar feed RSS real de películas o series según qué tocó
+        rss_movie_resp = client.get("/api?t=movie&cat=2000&offset=0&limit=10")
+        rss_tv_resp = client.get("/api?t=tvsearch&cat=5000&offset=0&limit=10")
+        combined_xml = rss_movie_resp.text + rss_tv_resp.text
+        assert "Resultado de validación" not in rss_movie_resp.text or "Resultado de validación" not in rss_tv_resp.text
+        assert (
+            "Matrix (1999) 2160p BDRemux SPANISH.mkv" in combined_xml
+            or "Lucifer S05 1080p WEB-DL SPANISH" in combined_xml
+        )
+
+        # Comprobar paginación con offset > total devuelve XML válido vacío (no dummy!)
+        page2 = client.get("/api?t=movie&cat=2000&offset=50&limit=10")
+        assert page2.status_code == 200
+        root = ET.fromstring(page2.text)
+        assert root.findall(".//item") == []
+
+        # Comprobar /health/rss no expone API keys ni URLs
+        health = client.get("/health/rss")
+        assert health.status_code == 200
+        body = health.text
+        assert "KEY-R1" not in body and "radarr.local" not in body
+        data = health.json()
+        assert data["enabled"] is True
+        assert data["searches_last_hour"] == 2
+        assert data["max_per_hour"] == 2
+
+        # Cuando Prowlarr descarga Matrix (hasFile=True), el siguiente sync la retira de la watchlist!
+        radarr_movies[0]["hasFile"] = True
+        total_after, removed_after = await rss.sync_arr_wanted()
+        assert total_after == 3
+        assert removed_after == 1
+
+
+async def test_passive_zero_config_watchlist_and_grab_cleanup(tmp_path):
+    settings = Settings(data_dir=tmp_path, testing=True, rss_enabled=True)
+    app = create_app(settings)
+    with TestClient(app) as client:
+
+        async def fake_details(*_args, **_kwargs):
+            return MediaMetadata(titles=["Origen"], year="2010", canonical_title="Origen")
+
+        async def fake_search(*_args, **_kwargs):
+            return []
+
+        app.state.search_service.metadata.details = fake_details
+        app.state.airdcpp.search = fake_search
+
+        # Búsqueda sin resultados -> se registra en watchlist pasiva automáticamente (Zero-Config)
+        resp = client.get("/api?t=movie&q=Origen&tmdbid=27205")
+        assert resp.status_code == 200
+        stats = await app.state.repository.rss_stats()
+        assert stats["watchlist"] == 1
+
+        # Simular que más tarde aparece un resultado y entra en rss_items
+        wl_item = WatchlistItem(
+            target_key=build_target_key("movie", tmdb_id="27205"),
+            source="passive",
+            media_type="movie",
+            category="2000",
+            title="Origen",
+            tmdb_id="27205",
+        )
+        res = SearchResult(
+            release_id="d" * 40,
+            name="Origen (2010) 1080p BluRay SPANISH.mkv",
+            size=10 * 1024**3,
+            item_type="file",
+            tth="TTHORIGEN",
+        )
+        now = int(time.time())
+        assert await app.state.repository.record_rss_results(wl_item, [res], now) == 1
+        # Segunda vez el mismo release_id -> 0 nuevos (discovered_at inmutable)
+        assert await app.state.repository.record_rss_results(wl_item, [res], now + 600) == 0
+
+        # prune_old_releases NO debe borrar releases vivos en rss_items
+        assert await app.state.repository.prune_old_releases(max_age_seconds=-10) == 0
+        assert await app.state.repository.get_release("d" * 40) is not None
+
+        # Cuando *arr hace grab por /api/v2/torrents/add -> se borra la entrada pasiva de watchlist
+        async def fake_download(_rel):
+            return "bundle-99"
+
+        app.state.airdcpp.download = fake_download
+        grab = client.post(
+            "/api/v2/torrents/add",
+            data={"urls": f"magnet:?xt=urn:btih:{'d' * 40}", "category": "radarr"},
+        )
+        assert grab.status_code == 200
+        stats_after = await app.state.repository.rss_stats()
+        assert stats_after["watchlist"] == 0
+
+
+async def test_rss_worker_yields_to_interactive_searches(tmp_path):
+    settings = Settings(data_dir=tmp_path, testing=True, rss_enabled=True)
+    app = create_app(settings)
+    with TestClient(app):
+        # Simular búsqueda interactiva recién hecha
+        app.state.airdcpp._last_interactive_at = time.monotonic()
+        assert app.state.airdcpp.is_busy_for_background(cooldown=45.0) is True
+        item, hits = await app.state.rss_service.check_one_due_item()
+        assert item is None and hits == 0
+
+
+async def test_ongoing_season_searches_individual_episodes_and_rss_curates_results(tmp_path):
+    from app.services.rss import VirtualRssService
+
+    now_dt = datetime.now(UTC)
+    old_iso = (now_dt - timedelta(days=3)).isoformat().replace("+00:00", "Z")
+
+    # Temporada S07 en emisión (5 emitidos de 8 totales, faltan 3): debe crear 3 objetivos individuales, no pack!
+    # Temporada S06 terminada (10 de 10 totales, faltan 4): debe crear 1 pack de temporada S06!
+    sonarr_series = [
+        {
+            "id": 20,
+            "title": "Astrid",
+            "year": 2019,
+            "tvdbId": 361330,
+            "seasons": [
+                {"seasonNumber": 6, "statistics": {"episodeCount": 10, "totalEpisodeCount": 10}},
+                {"seasonNumber": 7, "statistics": {"episodeCount": 5, "totalEpisodeCount": 8}},
+            ],
+        }
+    ]
+    sonarr_missing = {
+        "totalRecords": 7,
+        "records": [
+            {
+                "seriesId": 20,
+                "seasonNumber": s,
+                "episodeNumber": ep,
+                "monitored": True,
+                "hasFile": False,
+                "airDateUtc": old_iso,
+            }
+            for s, ep in ((7, 3), (7, 4), (7, 5), (6, 1), (6, 2), (6, 3), (6, 4))
+        ],
+    }
+
+    settings = Settings(
+        data_dir=tmp_path,
+        testing=True,
+        rss_enabled=True,
+        rss_arr_instances=SecretStr("sonarr|http://sonarr.local|KEY-S"),
+    )
+    app = create_app(settings)
+    with TestClient(app):
+        rss = app.state.rss_service
+
+        async def fake_arr_get(_url, _key, path):
+            if path == "/api/v3/series":
+                return sonarr_series
+            return sonarr_missing
+
+        rss._arr_get = fake_arr_get
+        total, _ = await rss.sync_arr_wanted()
+        # S06 pack (1) + S07E03, S07E04, S07E05 (3) = 4 objetivos!
+        assert total == 4
+
+    # Curado de resultados RSS: deduplica copias idénticas y equilibra 2160p + 1080p sin saturar con 20 copias
+    gib = 1024**3
+    many = [
+        SearchResult(release_id=f"u{i}" * 20, name=f"Film (2025) 2160p Remux v{i}.mkv", size=40 * gib)
+        for i in range(6)
+    ] + [
+        # Duplicado exacto de otro peer (mismo nombre y tamaño)
+        SearchResult(release_id="dup" + "0" * 37, name="Film (2025) 2160p Remux v0.mkv", size=40 * gib),
+    ] + [
+        SearchResult(release_id=f"f{i}" * 20, name=f"Film (2025) 1080p WEB-DL v{i}.mkv", size=8 * gib)
+        for i in range(6)
+    ]
+    curated = VirtualRssService._curate_rss_results(many, limit=8)
+    assert len(curated) == 8
+    assert sum("2160p" in r.name for r in curated) == 4
+    assert sum("1080p" in r.name for r in curated) == 4
+    assert len({r.name for r in curated}) == 8

@@ -8,6 +8,7 @@ _LOGGER_LABELS = {
     "app.services.music": "music",
     "app.services.airdcpp": "airdcpp",
     "app.services.metadata": "meta",
+    "app.services.rss": "rss",
     "app.routers.qbittorrent": "qbit",
     "app.routers.torznab": "torznab",
     "app.routers.general": "http",

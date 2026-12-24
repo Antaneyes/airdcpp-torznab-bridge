@@ -315,6 +315,7 @@ async def torrent_add(request: Request) -> Response:
                     added_on=int(time.time()),
                 )
             )
+            await request.app.state.repository.remove_passive_by_release(release_id)
             logger.info(
                 "Descarga iniciada | cat=%s | %r (%s) | bundle=%s",
                 category,
