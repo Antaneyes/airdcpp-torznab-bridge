@@ -527,7 +527,7 @@ class Repository:
             await db.commit()
         return added, removed
 
-    async def upsert_passive_watchlist(self, item: WatchlistItem, now: int) -> None:
+    async def upsert_passive_watchlist(self, item: WatchlistItem, now: int, max_passive: int = 500) -> None:
         async with self._connect() as db:
             await db.execute(
                 """INSERT INTO rss_watchlist
@@ -566,6 +566,18 @@ class Repository:
                     item.expires_at,
                 ),
             )
+            if max_passive > 0:
+                await db.execute(
+                    """DELETE FROM rss_watchlist
+                    WHERE source='passive'
+                      AND target_key NOT IN (
+                          SELECT target_key FROM rss_watchlist
+                          WHERE source='passive'
+                          ORDER BY last_seen_at DESC, created_at DESC
+                          LIMIT ?
+                      )""",
+                    (max_passive,),
+                )
             await db.commit()
 
     async def remove_passive_target(self, target_key: str) -> None:
@@ -676,10 +688,29 @@ class Repository:
                         (now, result.release_id),
                     )
                 elif sig in existing_sigs:
+                    canonical_id = existing_sigs[sig]
                     await db.execute(
                         "UPDATE rss_items SET last_seen_at=? WHERE release_id=?",
-                        (now, existing_sigs[sig]),
+                        (now, canonical_id),
                     )
+                    # En carpetas/bundles sin TTH, migrar el origen al peer recién visto online
+                    # sin cambiar el guid ni discovered_at (evita descargar desde un peer caído).
+                    if result.source_cid and (result.download_via_filelist or result.selected_files or not result.tth):
+                        await db.execute(
+                            """UPDATE releases
+                            SET source_cid=?, source_hub_url=?, source_path=?,
+                                selected_files=?, download_via_filelist=?, availability=?
+                            WHERE release_id=?""",
+                            (
+                                result.source_cid,
+                                result.source_hub_url,
+                                result.source_path,
+                                json.dumps(result.selected_files),
+                                int(result.download_via_filelist),
+                                result.availability,
+                                canonical_id,
+                            ),
+                        )
                 else:
                     await db.execute(
                         """INSERT INTO rss_items

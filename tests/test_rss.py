@@ -1072,3 +1072,129 @@ async def test_rss_anti_starvation_variant_rotation_multicat_tier_diversity_and_
         assert total_q == 1
         assert await app_q.state.repository.get_watchlist_item("movie:tmdb:101") is None
         assert await app_q.state.repository.get_watchlist_item("movie:tmdb:102") is not None
+
+
+async def test_rss_dead_peer_source_refresh_continuing_season_and_passive_cap(tmp_path):
+    now = int(time.time())
+    repo = Repository(tmp_path / "hardening.db")
+    await repo.initialize()
+
+    # 1. Cross-peer dedup refresca source_cid/source_path al peer online sin cambiar guid ni discovered_at
+    wl = WatchlistItem(
+        target_key="tv:tvdb:81189:s02",
+        source="arr",
+        media_type="tv",
+        category="5000",
+        title="Breaking Bad",
+        tvdb_id="81189",
+        season=2,
+    )
+    peer_dead = SearchResult(
+        release_id="1" * 40,
+        name="Breaking Bad (2008) S02 2160p WEB-DL SPANISH",
+        size=40 * 1024**3,
+        item_type="bundle",
+        source_cid="CID_DEAD",
+        source_hub_url="adcs://hub:1234",
+        source_path="/Series/BB/S02/",
+        download_via_filelist=True,
+    )
+    peer_live = SearchResult(
+        release_id="2" * 40,
+        name="Breaking Bad (2008) S02 2160p WEB-DL SPANISH",
+        size=40 * 1024**3 + 1024**2,
+        item_type="bundle",
+        source_cid="CID_LIVE",
+        source_hub_url="adcs://hub:1234",
+        source_path="/TV/Breaking Bad/Season 2/",
+        download_via_filelist=True,
+    )
+    assert await repo.record_rss_results(wl, [peer_dead], now - 3600) == 1
+    assert await repo.record_rss_results(wl, [peer_live], now) == 0
+    refreshed = await repo.get_release("1" * 40)
+    assert refreshed is not None
+    assert refreshed.source_cid == "CID_LIVE"
+    assert refreshed.source_path == "/TV/Breaking Bad/Season 2/"
+    feed_items, total = await repo.list_rss_items(["5000"])
+    assert total == 1
+    assert feed_items[0].discovered_at == now - 3600  # pubDate inmutable
+
+    # 2. Tope blando en watchlist pasiva (evita crecimiento ilimitado)
+    for i in range(5):
+        await repo.upsert_passive_watchlist(
+            WatchlistItem(
+                target_key=f"movie:tmdb:{i}",
+                source="passive",
+                media_type="movie",
+                category="2000",
+                title=f"M{i}",
+                tmdb_id=str(i),
+                created_at=now + i,
+                last_seen_at=now + i,
+                next_check_at=now + 3600,
+                expires_at=now + 86400,
+            ),
+            now + i,
+            max_passive=3,
+        )
+    assert (await repo.rss_stats())["watchlist"] == 3
+    assert await repo.get_watchlist_item("movie:tmdb:0") is None
+    assert await repo.get_watchlist_item("movie:tmdb:4") is not None
+
+    # 3. Serie continuing con epCount==totalEp pero emisión reciente (<14d) o nextAiring:
+    #    NO agrupa en season pack (sigue buscando episodios sueltos).
+    recent_iso = (datetime.now(UTC) - timedelta(days=3)).isoformat().replace("+00:00", "Z")
+    settings_s = Settings(
+        data_dir=tmp_path / "sonarr_cont",
+        testing=True,
+        rss_enabled=True,
+        rss_arr_instances=SecretStr("sonarr|http://sonarr.local|KS"),
+    )
+    app_s = create_app(settings_s)
+    with TestClient(app_s):
+        rss_s = app_s.state.rss_service
+
+        async def fake_s_get(_url, _key, path):
+            if path == "/api/v3/series":
+                return [
+                    {
+                        "id": 50,
+                        "title": "New Anime",
+                        "year": 2026,
+                        "tvdbId": 505050,
+                        "status": "continuing",
+                        "seasons": [
+                            {
+                                "seasonNumber": 1,
+                                "statistics": {
+                                    "episodeCount": 4,
+                                    "totalEpisodeCount": 4,
+                                    "previousAiring": recent_iso,
+                                },
+                            }
+                        ],
+                    }
+                ]
+            if "/wanted/missing" in path:
+                return {
+                    "totalRecords": 4,
+                    "records": [
+                        {
+                            "id": 100 + ep,
+                            "seriesId": 50,
+                            "seasonNumber": 1,
+                            "episodeNumber": ep,
+                            "monitored": True,
+                            "hasFile": False,
+                            "airDateUtc": recent_iso,
+                        }
+                        for ep in (1, 2, 3, 4)
+                    ],
+                }
+            return {"records": []}
+
+        rss_s._arr_get = fake_s_get
+        total_s, _ = await rss_s.sync_arr_wanted()
+        assert total_s == 4  # 4 episodios individuales, NO 1 season pack prematuro
+        assert await app_s.state.repository.get_watchlist_item("tv:tvdb:505050:s01") is None
+        assert await app_s.state.repository.get_watchlist_item("tv:tvdb:505050:s01e04") is not None

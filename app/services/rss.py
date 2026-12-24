@@ -563,7 +563,19 @@ class VirtualRssService:
                     break
             ep_aired = int(season_stats.get("episodeCount", 0) or 0)
             ep_total = int(season_stats.get("totalEpisodeCount", 0) or 0)
-            season_finished = ep_total > 0 and ep_aired >= ep_total
+            has_next_airing = bool(season_stats.get("nextAiring"))
+            prev_air_ts = _parse_iso_timestamp(season_stats.get("previousAiring"))
+            recently_airing_continuing = (
+                str(series.get("status") or "").lower() == "continuing"
+                and prev_air_ts > 0
+                and (now - prev_air_ts) < 14 * 86400
+            )
+            season_finished = (
+                not has_next_airing
+                and not recently_airing_continuing
+                and ep_total > 0
+                and ep_aired >= ep_total
+            )
             use_season_pack = season > 0 and (
                 (len(eps) >= _SEASON_GROUP_THRESHOLD and (season_finished or ep_total == 0))
                 or len(eps) >= _ONGOING_SEASON_EPISODE_CAP
@@ -1015,6 +1027,7 @@ class VirtualRssService:
                     await self.sync_arr_wanted()
                 if now_mono - self._last_prune_at >= 86400.0:
                     await self.repository.prune_old_rss_items(self.settings.rss_retention_days)
+                    await self.repository.prune_old_releases()
                     await self.repository.prune_folder_cache()
                     self._last_prune_at = now_mono
                 item, _ = await self.check_one_due_item()
