@@ -860,6 +860,28 @@ def test_format_arr_release_title_normalizes_movies_tv_qualities_and_spanish():
     )
     assert t9 == "Bright.Minds.7x02.1080p SPANISH.mkv"
 
+    # Película sin año en el nombre original: insertar (YYYY) tras el título y antes de [...]/tags técnicos
+    # para que Radarr parsee Título+Año (movieMatchType=Title) y no bloquee el auto-import (importBlocked).
+    t10 = format_arr_release_title(
+        "Primetime [WEB-DL 1080p x264 EAC3 5.1][Dual][Subs].mkv",
+        item_type="file",
+        media_type="movie",
+        year="2026",
+        languages=["Spanish"],
+        titles=["Primetime"],
+    )
+    assert t10 == "Primetime (2026) [WEB-DL 1080p x264 EAC3 5.1][Dual][Subs] SPANISH.mkv"
+
+    t11 = format_arr_release_title(
+        "El.Padrino.1080p.BluRay.x264.mkv",
+        item_type="file",
+        media_type="movie",
+        year="1972",
+        languages=["Spanish"],
+        titles=["El Padrino"],
+    )
+    assert t11 == "El.Padrino (1972) 1080p.BluRay.x264 SPANISH.mkv"
+
 
 async def test_issue18_and_pr17_skyhook_air_date_homonym_protection():
     from datetime import UTC, datetime

@@ -544,3 +544,112 @@ async def test_persistent_budget_and_cross_peer_dedup_and_subcategories(tmp_path
     xml = rss_feed_xml(feed_items, "http://bridge", "KEY", offset=0, total=total)
     assert 'name="category" value="5000"' in xml
     assert 'name="category" value="5045"' in xml
+
+
+async def test_watchlist_incinemas_transition_language_balance_and_no_tmdb_fallback(tmp_path):
+    from app.services.rss import VirtualRssService
+
+    repo = Repository(tmp_path / "bridge.db")
+    await repo.initialize()
+    now = int(time.time())
+
+    # 1. Película con released_at > 0 degradada a inCinemas (released_at=0) actualiza fecha y next_check_at
+    old_item = WatchlistItem(
+        target_key="movie:tmdb:1170608",
+        source="arr",
+        media_type="movie",
+        category="2000",
+        title="Dune: Parte tres",
+        year="2026",
+        tmdb_id="1170608",
+        released_at=now - 3 * 86400,
+        created_at=now - 3600,
+        next_check_at=now - 3600,
+        check_count=0,
+    )
+    await repo.sync_arr_watchlist([old_item], {"movie"}, now)
+
+    incinemas_item = old_item.model_copy(update={"released_at": 0, "next_check_at": now + 18 * 3600})
+    await repo.sync_arr_watchlist([incinemas_item], {"movie"}, now)
+    stored = await repo.get_watchlist_item("movie:tmdb:1170608")
+    assert stored is not None
+    assert stored.released_at == 0
+    assert stored.next_check_at == now + 18 * 3600
+
+    # Segundo sync sin cambios no debe deslizar next_check_at hacia adelante
+    incinemas_later = incinemas_item.model_copy(update={"next_check_at": now + 20 * 3600})
+    await repo.sync_arr_watchlist([incinemas_later], {"movie"}, now + 7200)
+    stored2 = await repo.get_watchlist_item("movie:tmdb:1170608")
+    assert stored2 is not None
+    assert stored2.next_check_at == now + 18 * 3600
+
+    # Simular que ya fue revisada 10 veces en cines y hoy sale en digital -> despierta con check_count=0
+    await repo.update_watchlist_check("movie:tmdb:1170608", now, now + 7 * 86400, 10, 0, False)
+    digital_item = old_item.model_copy(update={"released_at": now, "next_check_at": now + 12 * 3600})
+    await repo.sync_arr_watchlist([digital_item], {"movie"}, now + 60)
+    woken = await repo.get_watchlist_item("movie:tmdb:1170608")
+    assert woken is not None
+    assert woken.released_at == now
+    assert woken.check_count == 0
+    assert woken.next_check_at == now + 12 * 3600
+
+    # 2. Equilibrio de idiomas en _curate_rss_results (5 EN + 2 ES en 2160p -> 2 EN + 2 ES)
+    gib = 1024**3
+    multilang = [
+        SearchResult(
+            release_id=f"e{i}" * 20,
+            name=f"Film (2026) 2160p WEB-DL v{i}.mkv",
+            size=20 * gib,
+            languages=["English"],
+        )
+        for i in range(5)
+    ] + [
+        SearchResult(
+            release_id=f"s{i}" * 20,
+            name=f"Film (2026) 2160p WEB-DL SPANISH v{i}.mkv",
+            size=18 * gib,
+            languages=["Spanish"],
+        )
+        for i in range(2)
+    ]
+    curated = VirtualRssService._curate_rss_results(multilang, limit=4)
+    assert len(curated) == 4
+    assert sum("Spanish" in r.languages for r in curated) == 2
+    assert sum("English" in r.languages for r in curated) == 2
+
+    # 3. Sin TMDB_API_KEY, check_one_due_item pasa "Title (Year)" como query de respaldo
+    settings = Settings(data_dir=tmp_path / "notmdb", testing=True, rss_enabled=True, tmdb_api_key=SecretStr(""))
+    app = create_app(settings)
+    with TestClient(app):
+        await app.state.repository.sync_arr_watchlist(
+            [
+                WatchlistItem(
+                    target_key="movie:tmdb:99999",
+                    source="arr",
+                    media_type="movie",
+                    category="2000",
+                    title="Primetime",
+                    year="2026",
+                    tmdb_id="99999",
+                    released_at=now - 86400,
+                    created_at=now - 86400,
+                    next_check_at=now - 60,
+                )
+            ],
+            {"movie"},
+            now,
+        )
+        captured_queries: list[str | None] = []
+
+        async def fake_has_hub():
+            return True
+
+        async def fake_search(query, *_args, **_kwargs):
+            captured_queries.append(query)
+            return []
+
+        app.state.airdcpp.has_connected_hub = fake_has_hub
+        app.state.search_service.search = fake_search
+        checked, _ = await app.state.rss_service.check_one_due_item()
+        assert checked is not None
+        assert captured_queries == ["Primetime (2026)"]

@@ -626,7 +626,11 @@ class VirtualRssService:
                     background=True,
                 )
             else:
-                query_arg = None if (item.tmdb_id or item.tvdb_id or item.imdb_id) else item.title
+                has_tmdb_key = bool(self.settings.tmdb_api_key.get_secret_value().strip())
+                if item.media_type == "movie" and item.year and not has_tmdb_key:
+                    query_arg: str | None = f"{item.title} ({item.year})"
+                else:
+                    query_arg = item.title
                 results = await self.search_service.search(
                     query_arg,
                     item.category,
@@ -708,7 +712,7 @@ class VirtualRssService:
         other = [r for r in deduped if r not in uhd and r not in fhd]
         selected: list = []
         for bucket, quota in ((uhd, 4), (fhd, 4), (other, 2)):
-            for res in bucket[:quota]:
+            for res in VirtualRssService._pick_balanced_by_language(bucket, quota):
                 if len(selected) < limit and res not in selected:
                     selected.append(res)
         if len(selected) < limit:
@@ -718,6 +722,34 @@ class VirtualRssService:
                     if len(selected) >= limit:
                         break
         return selected
+
+    @staticmethod
+    def _pick_balanced_by_language(bucket: list, quota: int) -> list:
+        """Equilibra idiomas dentro de un mismo nivel de calidad (round-robin) sin perder orden."""
+        if len(bucket) <= quota:
+            return bucket
+        groups: dict[str, list] = {}
+        for res in bucket:
+            langs = getattr(res, "languages", None) or ()
+            lang_key = str(langs[0]).lower() if langs else ""
+            groups.setdefault(lang_key, []).append(res)
+        if len(groups) <= 1:
+            return bucket[:quota]
+        picked: list = []
+        queues = list(groups.values())
+        idx = 0
+        while len(picked) < quota:
+            progressed = False
+            for queue in queues:
+                if idx < len(queue):
+                    picked.append(queue[idx])
+                    progressed = True
+                    if len(picked) >= quota:
+                        break
+            if not progressed:
+                break
+            idx += 1
+        return picked
 
     @staticmethod
     def _item_label(item: WatchlistItem) -> str:

@@ -482,9 +482,18 @@ class Repository:
                         episode=excluded.episode,
                         artist=excluded.artist,
                         album=excluded.album,
-                        released_at=CASE
-                            WHEN excluded.released_at > 0 THEN excluded.released_at
-                            ELSE rss_watchlist.released_at
+                        released_at=excluded.released_at,
+                        check_count=CASE
+                            WHEN rss_watchlist.released_at = 0 AND excluded.released_at > 0 THEN 0
+                            ELSE rss_watchlist.check_count
+                        END,
+                        next_check_at=CASE
+                            WHEN rss_watchlist.released_at = 0 AND excluded.released_at > 0
+                                THEN excluded.next_check_at
+                            WHEN rss_watchlist.check_count = 0
+                                AND rss_watchlist.released_at != excluded.released_at
+                                THEN excluded.next_check_at
+                            ELSE rss_watchlist.next_check_at
                         END,
                         last_seen_at=excluded.last_seen_at,
                         expires_at=0""",

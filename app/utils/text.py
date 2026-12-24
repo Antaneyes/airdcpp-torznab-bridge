@@ -122,6 +122,19 @@ _NON_ROOT_FIRST_WORDS = frozenset(
 _SPANISH_AFTER_A = frozenset({"el", "la", "los", "las", "un", "una", "mi", "tu", "su", "lo"})
 _TV_EPISODE_SPLIT_RE = re.compile(r"\b(?:S\d{1,2}\s*E[P]?\d{1,3}|\d{1,2}x\d{1,3})\b", re.I)
 _TITLE_HAS_DISAMBIGUATOR_RE = re.compile(r"\((?:(?:19|20)\d{2}|US|UK|AU|CA|ES)\)\s*$", re.I)
+_MOVIE_YEAR_SPLIT_RE = re.compile(
+    r"(?:"
+    r"[\[{]"
+    r"|\(\s*(?:2160p|1080[pi]|720p|576p|480p|4k|uhd|web[-._ ]?dl|web[-._ ]?rip|blu[-._ ]?ray"
+    r"|bd[-._ ]?rip|br[-._ ]?rip|bd[-._ ]?remux|uhd[-._ ]?remux|remux|microhd|mhd|hdtv|dvdrip|dvdremux"
+    r"|x264|x265|h\.?264|h\.?265|hevc|av1|dual|multi|triaudio|castellano|spanish|vose)\b"
+    r"|(?<=[\s._\-])(?:2160p|1080[pi]|720p|576p|480p|m2160p|m1080p|m720p|4k|uhd"
+    r"|web[-._ ]?dl|web[-._ ]?rip|blu[-._ ]?ray|bd[-._ ]?rip|br[-._ ]?rip|bd[-._ ]?remux"
+    r"|uhd[-._ ]?remux|uhd[-._ ]?rip|remux|microhd|mhd|hdtv|hdrip|dvdrip|dvdremux"
+    r"|x264|x265|h\.?264|h\.?265|hevc|av1|dual|multi|triaudio|castellano|spanish|vose)\b"
+    r")",
+    re.I,
+)
 
 
 def strip_diacritics(value: str) -> str:
@@ -271,6 +284,17 @@ def season_pattern(season: int) -> re.Pattern[str]:
     )
 
 
+def _insert_movie_year(stem: str, year: str) -> str:
+    """Inserta ``(YYYY)`` justo tras el título de película y antes de tags técnicos o ``[...]``."""
+    match = _MOVIE_YEAR_SPLIT_RE.search(stem)
+    if match:
+        head = stem[: match.start()].rstrip(" ._-")
+        if head and re.search(r"[^\W_]", head):
+            tail = stem[match.start() :].lstrip(" ._-")
+            return f"{head} ({year}) {tail}" if tail else f"{head} ({year})"
+    return f"{stem} ({year})"
+
+
 def format_arr_release_title(
     name: str,
     *,
@@ -338,7 +362,7 @@ def format_arr_release_title(
             stem = (stem[: ed_match.start()] + " " + stem[ed_match.end() :]).strip()
             stem = f"{stem} {ed_text}"
         if year and not re.search(rf"\b{re.escape(year)}\b|[\[(](?:19|20)\d{{2}}[\])]", stem):
-            stem = f"{stem} ({year})"
+            stem = _insert_movie_year(stem, year)
 
     # 5. Series: limpiar {tmdb/tvdb} que rompen Sonarr, normalizar T1/Temporada 1 -> S01,
     # recolocar tags técnicos que queden delante de Sxx y usar el título canónico de Sonarr si existe.
