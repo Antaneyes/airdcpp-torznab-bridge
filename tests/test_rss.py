@@ -653,3 +653,208 @@ async def test_watchlist_incinemas_transition_language_balance_and_no_tmdb_fallb
         checked, _ = await app.state.rss_service.check_one_due_item()
         assert checked is not None
         assert captured_queries == ["Primetime (2026)"]
+
+
+async def test_rss_hardening_partial_sync_lock_passive_cutoff_and_zero_size_cache(tmp_path):
+    import asyncio
+
+    now = int(time.time())
+    old_iso = (datetime.now(UTC) - timedelta(days=5)).isoformat().replace("+00:00", "Z")
+
+    # 1. Fallo parcial de radarr4k NO debe purgar películas exclusivas de radarr4k en rss_watchlist
+    settings = Settings(
+        data_dir=tmp_path / "partial",
+        testing=True,
+        rss_enabled=True,
+        music_enabled=True,
+        rss_include_cutoff=True,
+        rss_arr_instances=SecretStr(
+            "radarr|http://radarr.local|K1,radarr4k|http://radarr4k.local|K2,"
+            "sonarr|http://sonarr.local|K3,lidarr|http://lidarr.local|K4"
+        ),
+    )
+    app = create_app(settings)
+    with TestClient(app):
+        rss = app.state.rss_service
+        radarr4k_down = False
+
+        async def fake_arr_get(url, _key, path):
+            if "radarr4k" in url:
+                if radarr4k_down:
+                    raise httpx.ConnectError("radarr4k restarting")
+                if path == "/api/v3/movie":
+                    return [
+                        {
+                            "title": "Dune 4K Only",
+                            "year": 2024,
+                            "tmdbId": 400001,
+                            "monitored": True,
+                            "hasFile": False,
+                            "isAvailable": True,
+                            "status": "released",
+                            "digitalRelease": old_iso,
+                        }
+                    ]
+                return {"records": []}
+            if "radarr.local" in url:
+                if path == "/api/v3/movie":
+                    return [
+                        {
+                            "title": "Movie 1080p",
+                            "year": 2024,
+                            "tmdbId": 100001,
+                            "monitored": True,
+                            "hasFile": False,
+                            "isAvailable": True,
+                            "status": "released",
+                            "digitalRelease": old_iso,
+                        }
+                    ]
+                return {"records": []}
+            if "sonarr.local" in url:
+                if path == "/api/v3/series":
+                    return [{"id": 9, "title": "Severance", "year": 2022, "tvdbId": 371980, "seasons": []}]
+                if "wanted/missing" in path:
+                    return {"totalRecords": 0, "records": []}
+                if "wanted/cutoff" in path:
+                    return {
+                        "totalRecords": 1,
+                        "records": [
+                            {"seriesId": 9, "seasonNumber": 1, "episodeNumber": 2, "monitored": True}
+                        ],
+                    }
+            if "lidarr.local" in url:
+                if "wanted/missing" in path:
+                    return {"records": []}
+                if "wanted/cutoff" in path:
+                    return {
+                        "records": [
+                            {"title": "Discovery", "monitored": True, "artist": {"artistName": "Daft Punk"}}
+                        ]
+                    }
+            return {}
+
+        rss._arr_get = fake_arr_get
+        # Sync completo inicial: 2 movies + 1 sonarr cutoff + 1 lidarr cutoff = 4
+        total, removed = await rss.sync_arr_wanted()
+        assert total == 4 and removed == 0
+        assert await app.state.repository.get_watchlist_item("movie:tmdb:400001") is not None
+        assert await app.state.repository.get_watchlist_item("tv:tvdb:371980:s01e02") is not None
+        assert await app.state.repository.get_watchlist_item("music:daft punk:discovery") is not None
+
+        # Ahora radarr4k cae temporalmente: NO debe borrarse movie:tmdb:400001
+        radarr4k_down = True
+        _, removed_partial = await rss.sync_arr_wanted()
+        assert removed_partial == 0
+        assert await app.state.repository.get_watchlist_item("movie:tmdb:400001") is not None
+
+    # 2. Modo pasivo: ID sin texto no guarda key como title, omite fallback texto inmediato y borra al agarrar
+    settings_p = Settings(data_dir=tmp_path / "passive", testing=True, rss_enabled=True, rss_max_searches_per_hour=1)
+    app_p = create_app(settings_p)
+    with TestClient(app_p) as client:
+        rss_p = app_p.state.rss_service
+        interactive_rel = SearchResult(
+            release_id="e" * 40,
+            name="Arrival (2016) 1080p BluRay SPANISH.mkv",
+            size=9 * 1024**3,
+            item_type="file",
+            tth="TTHARRIVAL",
+        )
+        await app_p.state.repository.save_releases([interactive_rel])
+
+        # Búsqueda por ID sin q -> title="" (nunca "movie:tmdb:329865")
+        assert await rss_p.record_passive_search(
+            media_type="movie",
+            category="2000",
+            query=None,
+            tmdb_id="329865",
+            release_ids=[interactive_rel.release_id],
+        )
+        wl = await app_p.state.repository.get_watchlist_item("movie:tmdb:329865")
+        assert wl is not None and wl.title == ""
+
+        # Fallback texto inmediato (sin resultados) tras búsqueda por ID -> omitido (sin duplicado)
+        assert not await rss_p.record_passive_search(
+            media_type="movie",
+            category="2000",
+            query="Arrival 2016",
+            release_ids=[],
+        )
+        assert (await app_p.state.repository.rss_stats())["watchlist"] == 1
+
+        # Al agarrar el release de la búsqueda interactiva -> borra la entrada pasiva aunque no esté en rss_items
+        async def fake_dl(_rel):
+            return "b-1"
+
+        app_p.state.airdcpp.download = fake_dl
+        resp = client.post(
+            "/api/v2/torrents/add",
+            data={"urls": f"magnet:?xt=urn:btih:{interactive_rel.release_id}", "category": "radarr"},
+        )
+        assert resp.status_code == 200
+        assert (await app_p.state.repository.rss_stats())["watchlist"] == 0
+
+        # Lock concurrente en check_one_due_item: con presupuesto=1/h, dos llamadas simultáneas solo ejecutan 1
+        await app_p.state.repository.upsert_passive_watchlist(
+            WatchlistItem(
+                target_key="movie:tmdb:555",
+                source="passive",
+                media_type="movie",
+                category="2000",
+                title="",
+                tmdb_id="555",
+                next_check_at=now - 10,
+                expires_at=now + 86400,
+            ),
+            now,
+        )
+        calls = 0
+        seen_queries: list[str | None] = []
+
+        async def fake_hub():
+            return True
+
+        async def slow_search(query, *_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            seen_queries.append(query)
+            await asyncio.sleep(0.05)
+            return []
+
+        app_p.state.airdcpp.has_connected_hub = fake_hub
+        app_p.state.search_service.search = slow_search
+        (i1, _), (i2, _) = await asyncio.gather(rss_p.check_one_due_item(), rss_p.check_one_due_item())
+        assert calls == 1
+        assert seen_queries == [None]  # Nunca pasa "movie:tmdb:555" como query
+        assert (i1 is None) != (i2 is None)
+
+    # 3. inspected_folder_cache: folder_size == 0 con dirs > 0 (Issue #19) revalida a las 24h
+    repo_c = Repository(tmp_path / "cache.db")
+    await repo_c.initialize()
+    await repo_c.save_cached_folder_inspection("CID1", "/Series/Show/", 2, 0, 0, 3, "invalid", None)
+    hit_now, _, _ = await repo_c.get_cached_folder_inspection("CID1", "/Series/Show/", 2, 0, 0, 3)
+    assert hit_now is True
+    # Simular que pasaron 25h -> aunque el TTL general es 30d, size==0 caduca a las 24h
+    async with repo_c._connect() as db:
+        await db.execute("UPDATE inspected_folder_cache SET updated_at = updated_at - 90000")
+        await db.commit()
+    hit_expired, _, _ = await repo_c.get_cached_folder_inspection("CID1", "/Series/Show/", 2, 0, 0, 3)
+    assert hit_expired is False
+
+    # 4. Orden determinista en list_rss_items con empates de discovered_at y size + subcats en validation
+    r_b = SearchResult(release_id="b" * 40, name="Film (2025) 1080p B.mkv", size=5 * 1024**3)
+    r_a = SearchResult(release_id="a" * 40, name="Film (2025) 1080p A.mkv", size=5 * 1024**3)
+    wl_t = WatchlistItem(target_key="movie:tmdb:77", source="arr", media_type="movie", category="2000", title="Film")
+    await repo_c.record_rss_results(wl_t, [r_b, r_a], now)
+    listed, total_l = await repo_c.list_rss_items("2000")
+    assert total_l == 2
+    assert [x.result.release_id for x in listed] == ["a" * 40, "b" * 40]
+
+    # Validation item incluye subcategorías para pasar /indexer/test con cat=2045/5045/3040
+    from app.utils.xml import feed_xml
+
+    val = SearchResult(release_id="0" * 40, name="Validation", size=1, item_type="validation")
+    xml_audio = feed_xml([val], "http://bridge", "K", "3040", None, None)
+    assert 'name="category" value="3000"' in xml_audio
+    assert 'name="category" value="3040"' in xml_audio
+    assert 'name="category" value="3010"' in xml_audio

@@ -315,7 +315,10 @@ async def torrent_add(request: Request) -> Response:
                     added_on=int(time.time()),
                 )
             )
-            await request.app.state.repository.remove_passive_by_release(release_id)
+            if hasattr(request.app.state, "rss_service"):
+                await request.app.state.rss_service.on_release_grabbed(release_id)
+            else:
+                await request.app.state.repository.remove_passive_by_release(release_id)
             logger.info(
                 "Descarga iniciada | cat=%s | %r (%s) | bundle=%s",
                 category,

@@ -568,6 +568,12 @@ class Repository:
             )
             await db.commit()
 
+    async def remove_passive_target(self, target_key: str) -> None:
+        """Elimina una entrada pasiva concreta de la watchlist por target_key."""
+        async with self._connect() as db:
+            await db.execute("DELETE FROM rss_watchlist WHERE target_key=? AND source='passive'", (target_key,))
+            await db.commit()
+
     async def remove_passive_by_release(self, release_id: str) -> None:
         """Cuando *arr descarga un release, elimina su entrada pasiva de la watchlist."""
         async with self._connect() as db:
@@ -717,7 +723,7 @@ class Repository:
                     FROM rss_items i
                     JOIN releases r ON r.release_id = i.release_id
                     WHERE i.category = ?
-                    ORDER BY i.discovered_at DESC, r.size DESC
+                    ORDER BY i.discovered_at DESC, r.size DESC, i.release_id ASC
                     LIMIT ? OFFSET ?""",
                     (category_family, limit, offset),
                 )
@@ -795,8 +801,8 @@ class Repository:
     ) -> tuple[bool, str, dict | None]:
         """Devuelve (hit, status, result_dict) si la carpeta no ha cambiado desde la última inspección."""
         cache_key = f"{cid}|{folder_path}|{season}"
-        # Para peers sin metadatos recursivos (0/0/0), revalidar tras 24h máximo.
-        is_unknown_meta = folder_size == 0 and folder_files == 0 and folder_dirs == 0
+        # Para peers sin tamaño recursivo (0 B, p. ej. carpetas tipo Issue #19), revalidar tras 24h máximo.
+        is_unknown_meta = folder_size == 0
         effective_ttl = min(max_age_seconds, 86400) if is_unknown_meta else max_age_seconds
         cutoff = int(time.time()) - effective_ttl
         async with self._connect() as db:

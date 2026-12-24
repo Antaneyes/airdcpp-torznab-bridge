@@ -115,6 +115,7 @@ async def torznab(
                 episode=parsed_ep,
                 artist=artist if is_music else None,
                 album=album if is_music else None,
+                release_ids=[r.release_id for r in results],
             )
         start = parsed_offset or 0
         if parsed_limit is not None:
