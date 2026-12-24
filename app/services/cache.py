@@ -41,3 +41,14 @@ class AsyncTTLCache[T]:
     async def clear(self) -> None:
         async with self._lock:
             self._values.clear()
+
+    async def close(self) -> None:
+        """Cancela y espera cualquier tarea en vuelo antes de cerrar el cliente HTTP."""
+        async with self._lock:
+            tasks = list(self._inflight.values())
+            self._inflight.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)

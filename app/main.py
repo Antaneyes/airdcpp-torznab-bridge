@@ -73,6 +73,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             await rss_service.stop()
+            await cache.close()
             await http.aclose()
             logger.info("AirDC++ Bridge detenido")
 

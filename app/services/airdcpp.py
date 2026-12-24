@@ -238,12 +238,12 @@ class AirDCClient:
             instance_id = created_id
             yield created_id
         finally:
-            if instance_id is not None:
+            if instance_id is not None and not self.http.is_closed:
                 try:
                     await self.http.delete(
                         f"{self.settings.airdcpp_url}/api/v1/search/{instance_id}", headers=self.headers
                     )
-                except httpx.HTTPError:
+                except (httpx.HTTPError, RuntimeError):
                     logger.warning("No se pudo eliminar la búsqueda AirDC++ %s", instance_id)
 
     async def _search_once(
@@ -377,18 +377,18 @@ class AirDCClient:
                         return
                 yield True, restore_needed, original_path
             finally:
-                if opened:
+                if opened and not self.http.is_closed:
                     try:
                         await self.http.delete(
                             f"{self.settings.airdcpp_url}/api/v1/filelists/{cid}", headers=self.headers
                         )
-                    except httpx.HTTPError:
+                    except (httpx.HTTPError, RuntimeError):
                         logger.warning("No se pudo cerrar la lista parcial %s", cid)
-                elif restore_needed[0] and original_path:
+                elif restore_needed[0] and original_path and not self.http.is_closed:
                     try:
                         await self._change_filelist_directory(cid, original_path)
                         logger.debug("Lista cid=%s restaurada en %r", cid, original_path)
-                    except (AirDCError, httpx.HTTPError):
+                    except (AirDCError, httpx.HTTPError, RuntimeError):
                         logger.warning("No se pudo restaurar la lista cid=%s en %r", cid, original_path)
 
     async def folder_items(self, folder: dict, open_cids: set[str] | None = None) -> list[dict] | None:

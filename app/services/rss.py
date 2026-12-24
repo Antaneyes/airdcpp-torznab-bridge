@@ -685,7 +685,11 @@ class VirtualRssService:
             deduped.append(res)
         if len(deduped) <= limit:
             return deduped
-        uhd = [r for r in deduped if "2160p" in r.name.lower() or "4k" in r.name.lower()]
+        uhd = [
+            r
+            for r in deduped
+            if "2160p" in r.name.lower() or ("4k" in r.name.lower() and "1080p" not in r.name.lower())
+        ]
         fhd = [r for r in deduped if r not in uhd and "1080p" in r.name.lower()]
         other = [r for r in deduped if r not in uhd and r not in fhd]
         selected: list = []
