@@ -122,6 +122,27 @@ _NON_ROOT_FIRST_WORDS = frozenset(
 _SPANISH_AFTER_A = frozenset({"el", "la", "los", "las", "un", "una", "mi", "tu", "su", "lo"})
 _TV_EPISODE_SPLIT_RE = re.compile(r"\b(?:S\d{1,2}\s*E[P]?\d{1,3}|\d{1,2}x\d{1,3})\b", re.I)
 _TITLE_HAS_DISAMBIGUATOR_RE = re.compile(r"\((?:(?:19|20)\d{2}|US|UK|AU|CA|ES)\)\s*$", re.I)
+_MOVIE_YEAR_SPLIT_RE = re.compile(
+    r"(?:"
+    r"[\[{]"
+    r"|\(\s*(?:2160p|1080[pi]|720p|576p|480p|4k|uhd|web[-._ ]?dl|web[-._ ]?rip|blu[-._ ]?ray"
+    r"|bd[-._ ]?rip|br[-._ ]?rip|bd[-._ ]?remux|uhd[-._ ]?remux|remux|microhd|mhd|hdtv|dvdrip|dvdremux"
+    r"|x264|x265|h\.?264|h\.?265|hevc|av1|dual|multi|triaudio|castellano|spanish|vose)\b"
+    r"|(?<=[\s._\-])(?:2160p|1080[pi]|720p|576p|480p|m2160p|m1080p|m720p|4k|uhd"
+    r"|web[-._ ]?dl|web[-._ ]?rip|blu[-._ ]?ray|bd[-._ ]?rip|br[-._ ]?rip|bd[-._ ]?remux"
+    r"|uhd[-._ ]?remux|uhd[-._ ]?rip|remux|microhd|mhd|hdtv|hdrip|dvdrip|dvdremux"
+    r"|x264|x265|h\.?264|h\.?265|hevc|av1|dual|multi|triaudio|castellano|spanish|vose)\b"
+    r")",
+    re.I,
+)
+
+
+def _strip_diacritics_keep_enie(value: str) -> str:
+    """Elimina tildes para consultas ADC conservando ñ/Ñ (en hubs hispanos 'senor' devuelve 0)."""
+    if not value or value.isascii():
+        return value
+    protected = value.replace("ñ", "\ue000").replace("Ñ", "\ue001")
+    return strip_diacritics(protected).replace("\ue000", "ñ").replace("\ue001", "Ñ")
 
 
 def strip_diacritics(value: str) -> str:
@@ -183,8 +204,10 @@ def title_roots(titles: list[str], year: str | None = None) -> list[str]:
 
 
 def has_latin_script(value: str) -> bool:
-    """Indica si el texto usa escritura latina o dígitos (evita buscar hebreo/CJK/cirílico)."""
-    return bool(_LATIN_LETTER_RE.search(value) or any(ch.isdigit() for ch in value))
+    """Indica si el texto usa escritura latina o solo dígitos/símbolos (descarta CJK/cirílico con números)."""
+    return bool(_LATIN_LETTER_RE.search(value)) or (
+        any(ch.isdigit() for ch in value) and not any(ch.isalpha() for ch in value)
+    )
 
 
 def collapse_punctuation_variants(value: str) -> list[str]:
@@ -217,10 +240,24 @@ def search_variants(titles: list[str], year: str | None = None) -> list[str]:
     full_titles = [clean_search_pattern(title) for title in expanded_titles]
     full_titles = list(dict.fromkeys(title for title in full_titles if title))
     roots = title_roots(expanded_titles, year)
+    def _dedup_semantic(raw_candidates: list[str], seen_norm: set[str]) -> list[str]:
+        out: list[str] = []
+        for candidate in raw_candidates:
+            normalized = normalize_text(candidate)
+            if candidate and normalized not in seen_norm:
+                seen_norm.add(normalized)
+                out.append(candidate)
+        return out
+
+    seen_semantic: set[str] = set()
     if year:
         base = roots + full_titles
-        candidates = [title if year in normalize_text(title).split() else f"{title} {year}" for title in base]
-        candidates.extend(base)
+        with_year = _dedup_semantic(
+            [title if year in normalize_text(title).split() else f"{title} {year}" for title in base],
+            seen_semantic,
+        )
+        without_year = _dedup_semantic(base, seen_semantic)
+        blocks = [with_year, without_year]
     else:
         # Sin año (series), quitamos un año de desambiguación al final ("Shogun 2024" -> "Shogun")
         # y priorizamos títulos completos frente a raíces de una sola palabra.
@@ -232,27 +269,27 @@ def search_variants(titles: list[str], year: str | None = None) -> list[str]:
             tv_titles.append(title)
         multi_roots = [r for r in roots if len(r.split()) >= 2]
         short_roots = [r for r in roots if len(r.split()) < 2]
-        candidates = tv_titles + multi_roots + short_roots
-    semantic_variants: list[str] = []
-    seen_semantic: set[str] = set()
-    for candidate in candidates:
-        normalized = normalize_text(candidate)
-        if candidate and normalized not in seen_semantic:
-            seen_semantic.add(normalized)
-            semantic_variants.append(candidate)
+        semantic_variants = _dedup_semantic(tv_titles + multi_roots + short_roots, seen_semantic)
+        blocks = [semantic_variants[:2], semantic_variants[2:]]
 
-    # ADC compara los términos en cada cliente remoto y algunos clientes no
-    # consideran equivalentes las letras acentuadas. Conservamos la consulta
-    # original y añadimos una transliterada aunque ambas sean semánticamente
-    # iguales para nuestros filtros locales.
+    # ADC compara los términos en cada cliente remoto sin plegar tildes. Emitimos por bloques:
+    # primero los títulos principales originales (p. ej. español + inglés) y enseguida sus
+    # versiones sin tildes (conservando ñ), para que una tilde no desplace al título inglés
+    # ni quede fuera del cupo de búsqueda interactiva.
     variants: list[str] = []
     seen: set[str] = set()
-    for candidate in semantic_variants:
-        for variant in (candidate, strip_diacritics(candidate)):
+    for block in blocks:
+        for variant in block:
             key = " ".join(variant.casefold().split())
             if key and key not in seen:
                 seen.add(key)
                 variants.append(variant)
+        for variant in block:
+            stripped = _strip_diacritics_keep_enie(variant)
+            key = " ".join(stripped.casefold().split())
+            if key and key not in seen:
+                seen.add(key)
+                variants.append(stripped)
     return variants
 
 
@@ -269,6 +306,17 @@ def season_pattern(season: int) -> re.Pattern[str]:
         rf"|0?{season}\s*[ªºa]?\s*(?:Temporada|Temp))\b",
         re.I,
     )
+
+
+def _insert_movie_year(stem: str, year: str) -> str:
+    """Inserta ``(YYYY)`` justo tras el título de película y antes de tags técnicos o ``[...]``."""
+    match = _MOVIE_YEAR_SPLIT_RE.search(stem)
+    if match:
+        head = stem[: match.start()].rstrip(" ._-")
+        if head and re.search(r"[^\W_]", head):
+            tail = stem[match.start() :].lstrip(" ._-")
+            return f"{head} ({year}) {tail}" if tail else f"{head} ({year})"
+    return f"{stem} ({year})"
 
 
 def format_arr_release_title(
@@ -338,7 +386,7 @@ def format_arr_release_title(
             stem = (stem[: ed_match.start()] + " " + stem[ed_match.end() :]).strip()
             stem = f"{stem} {ed_text}"
         if year and not re.search(rf"\b{re.escape(year)}\b|[\[(](?:19|20)\d{{2}}[\])]", stem):
-            stem = f"{stem} ({year})"
+            stem = _insert_movie_year(stem, year)
 
     # 5. Series: limpiar {tmdb/tvdb} que rompen Sonarr, normalizar T1/Temporada 1 -> S01,
     # recolocar tags técnicos que queden delante de Sxx y usar el título canónico de Sonarr si existe.

@@ -54,3 +54,24 @@ def test_feed_can_link_release_title_to_browse_endpoint():
 
     assert item is not None
     assert item.findtext("comments") == f"https://bridge.example/browse/{'b' * 40}?apikey=secret%20key"
+
+
+def test_feed_emits_video_and_audio_subcategories():
+    def _cats(name: str, category: str, season: int | None = None) -> list[str]:
+        res = SearchResult(release_id="c" * 40, name=name, size=100)
+        root = ET.fromstring(feed_xml([res], "http://bridge", "k", category, season, None))
+        item = root.find("./channel/item")
+        assert item is not None
+        return [
+            attr.attrib["value"]
+            for attr in item.findall("{http://torznab.com/schemas/2015/feed}attr")
+            if attr.attrib["name"] == "category"
+        ]
+
+    assert _cats("Movie (2024) 2160p WEB-DL.mkv", "2000") == ["2000", "2045"]
+    assert _cats("Movie (2024) Master 4K 1080p.mkv", "2000") == ["2000", "2040"]
+    assert _cats("Show S01 2160p HEVC", "5000", 1) == ["5000", "5045"]
+    assert _cats("Show S01 1080p WEB-DL", "5000", 1) == ["5000", "5040"]
+    assert _cats("Metallica - Master of Puppets (1986) [FLAC]", "3000") == ["3000", "3040"]
+    assert _cats("Metallica - Master of Puppets (1986) [MP3]", "3000") == ["3000", "3010"]
+    assert _cats("Metallica - Master of Puppets (1986)", "3000") == ["3000"]
